@@ -129,7 +129,7 @@ db.exec(`
     id INTEGER PRIMARY KEY,
     name TEXT NOT NULL,
     provider TEXT NOT NULL DEFAULT '',
-    source_type TEXT NOT NULL CHECK(source_type IN ('rss','atom','json','website')),
+    source_type TEXT NOT NULL CHECK(source_type IN ('rss','atom','json','website','firecrawl')),
     source_url TEXT NOT NULL UNIQUE,
     category TEXT NOT NULL CHECK(category IN ('Bursary','University','College','Learnership','Apprenticeship','Internship','Certification')),
     enabled INTEGER NOT NULL DEFAULT 1,
@@ -242,10 +242,10 @@ function migrateSchema() {
   addColumn('opportunity_sources','terms_confirmed','INTEGER NOT NULL DEFAULT 0');
   addColumn('opportunity_sources','direct_provider','INTEGER NOT NULL DEFAULT 1');
   const sourceSql=db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='opportunity_sources'").get()?.sql||'';
-  if(!sourceSql.includes("'website'"))db.exec(`BEGIN IMMEDIATE;
+  if(!sourceSql.includes("'firecrawl'"))db.exec(`BEGIN IMMEDIATE;
     CREATE TABLE opportunity_sources_new (
       id INTEGER PRIMARY KEY, name TEXT NOT NULL, provider TEXT NOT NULL DEFAULT '',
-      source_type TEXT NOT NULL CHECK(source_type IN ('rss','atom','json','website')),
+      source_type TEXT NOT NULL CHECK(source_type IN ('rss','atom','json','website','firecrawl')),
       source_url TEXT NOT NULL UNIQUE,
       category TEXT NOT NULL CHECK(category IN ('Bursary','University','College','Learnership','Apprenticeship','Internship','Certification')),
       enabled INTEGER NOT NULL DEFAULT 1, terms_confirmed INTEGER NOT NULL DEFAULT 0, direct_provider INTEGER NOT NULL DEFAULT 1,
@@ -573,6 +573,7 @@ async function publicSourceUrl(raw){
 }
 async function fetchOpportunitySource(source){
   if(!source.terms_confirmed)throw new Error('Confirm source terms and automated-access permission before enabling discovery.');
+  if(source.source_type==='firecrawl')return fetchFirecrawlOpportunities(source);
   const sourceUrl=await publicSourceUrl(source.source_url);await robotsAllowed(sourceUrl);const response=await fetch(sourceUrl,{redirect:'error',signal:AbortSignal.timeout(12000),headers:{'User-Agent':'PQ-Tutor-Opportunity-Discovery/1.0','Accept':source.source_type==='json'?'application/json, application/feed+json':source.source_type==='website'?'text/html, application/xhtml+xml':'application/atom+xml, application/rss+xml, application/xml, text/xml'}});
   if(!response.ok)throw new Error(`Source returned HTTP ${response.status}.`);
   if(Number(response.headers.get('content-length'))>1_500_000)throw new Error('Source response exceeded the 1.5 MB limit.');
@@ -608,6 +609,66 @@ async function fetchOpportunitySource(source){
   }
   return {imported,updated,duplicates};
 }
+function firecrawlDomainAllowed(candidateUrl,allowedHost){
+  try{const u=new URL(candidateUrl),host=u.hostname.toLowerCase().replace(/\.$/,''),allowedHosts=Array.isArray(allowedHost)?allowedHost:[allowedHost];return u.protocol==='https:'&&allowedHosts.some(root=>root&&(host===root||host.endsWith(`.${root}`)));}catch{return false;}
+}
+function firecrawlFailure(status,payload){
+  const code=String(payload?.code||'').toLowerCase();
+  if(status===401||status===403)return new Error('Firecrawl rejected FIRECRAWL_API_KEY. Check that the server key is valid and has API access.');
+  if(status===402||code.includes('insufficient_credits')||/credit/i.test(String(payload?.error||'')))return new Error('Firecrawl credits are exhausted. Add credits or change the Firecrawl plan, then retry.');
+  if(status===429)return new Error('Firecrawl rate limit reached. Wait before retrying.');
+  return new Error(`Firecrawl API request failed (HTTP ${status}${code?`, ${code}`:''}).`);
+}
+async function firecrawlRequest(endpoint,payload){
+  const key=String(process.env.FIRECRAWL_API_KEY||'').trim();
+  if(!key)return Promise.reject(new Error('FIRECRAWL_API_KEY is not configured in the server environment.'));
+  let response;try{response=await fetch(`https://api.firecrawl.dev/v2/${endpoint}`,{method:'POST',redirect:'error',signal:AbortSignal.timeout(45000),headers:{Authorization:`Bearer ${key}`,'Content-Type':'application/json'},body:JSON.stringify(payload)});}catch(error){throw new Error(`Could not reach Firecrawl: ${String(error.message||'network error').slice(0,180)}.`);}
+  let data={};try{data=await response.json();}catch{}
+  if(!response.ok||data.success===false)throw firecrawlFailure(response.status||500,data);
+  return data.data||data;
+}
+const FIRECRAWL_FIELDS_SCHEMA={type:'object',properties:{title:{type:'string',description:'Title as stated on this page; otherwise empty string.'},provider:{type:'string',description:'Provider name stated on this page; otherwise empty string.'},eligibility:{type:'string',description:'Eligibility copied from this page; do not infer; otherwise empty string.'},category:{type:'string',description:'Opportunity category stated or clearly supported by this page; otherwise empty string.'},description:{type:'string',description:'Brief factual description from this page; do not add claims; otherwise empty string.'},studyLevel:{type:'string',description:'Grade or study level stated on this page; otherwise empty string.'},openingDate:{type:'string',description:'Opening date only if explicitly stated on this page, preferably YYYY-MM-DD; never infer; otherwise empty string.'},closingDate:{type:'string',description:'Closing/deadline date only if explicitly stated on this page, preferably YYYY-MM-DD; never infer; otherwise empty string.'},closingTime:{type:'string',description:'Closing time only if explicitly stated; otherwise empty string.'},applicationLink:{type:'string',description:'Official application link explicitly linked from this page; otherwise empty string.'}},required:['title','provider','eligibility','category','description','studyLevel','openingDate','closingDate','closingTime','applicationLink'],additionalProperties:false};
+function firecrawlSearchTerms(category){return ({Bursary:'bursary scholarship funding applications',University:'university applications admissions',College:'college TVET applications',Learnership:'learnership applications',Apprenticeship:'apprenticeship applications',Internship:'internship applications',Certification:'Grade 12 certification skills programme applications'})[category]||'student opportunity applications';}
+async function fetchFirecrawlOpportunities(source){
+  if(!String(process.env.FIRECRAWL_API_KEY||'').trim())throw new Error('FIRECRAWL_API_KEY is not configured in the server environment.');
+  const configured=await publicSourceUrl(source.source_url),root=new URL(configured),allowedHost=root.hostname.toLowerCase().replace(/\.$/,'');
+  if(root.pathname!=='/'||root.search||root.hash)throw new Error('Firecrawl source must be an official HTTPS domain root, such as https://university.example/.');
+  if(!source.direct_provider)throw new Error('Firecrawl discovery is limited to admin-approved direct provider domains; aggregator domains are not accepted.');
+  // Firecrawl Search is restricted to this admin-managed provider-domain allowlist entry.
+  const search=await firecrawlRequest('search',{query:`South Africa ${firecrawlSearchTerms(source.category)} current opening closing deadline`,limit:8,sources:[{type:'web'}],includeDomains:[allowedHost],country:'ZA'});
+  const candidates=Array.isArray(search.web)?search.web:[],applicationDomains=db.prepare("SELECT source_url FROM opportunity_sources WHERE source_type='firecrawl' AND enabled=1 AND direct_provider=1").all().map(row=>{try{return new URL(row.source_url).hostname.toLowerCase().replace(/\.$/,'');}catch{return '';}});let imported=0,updated=0,duplicates=0,processed=0;
+  const insert=db.prepare(`INSERT INTO opportunities(category,title,provider,eligibility,opening_date,deadline,deadline_time,study_level,status,official_url,source_url,last_checked,discovered_at,description,is_sample,created_at,updated_at,duplicate_of,origin,review_reason) VALUES(?,?,?,?,?,?,?,?, 'pending_review',?,?,?,?,?,0,?,?,?,'automatic',?)`);
+  const update=db.prepare(`UPDATE opportunities SET category=?,title=?,provider=?,eligibility=?,opening_date=?,deadline=?,deadline_time=?,study_level=?,status=CASE WHEN status IN ('closed','expired','draft') THEN status ELSE 'pending_review' END,official_url=?,source_url=?,last_checked=?,discovered_at=COALESCE(discovered_at,?),description=?,updated_at=?,review_reason=? WHERE id=? AND origin='automatic'`);
+  for(const candidate of candidates.slice(0,8)){
+    const candidateUrl=String(candidate.url||'').trim();if(!firecrawlDomainAllowed(candidateUrl,allowedHost))continue;
+    try{const verified=await publicSourceUrl(candidateUrl);await robotsAllowed(verified);}catch{continue;}
+    const extracted=await firecrawlRequest('scrape',{url:candidateUrl,onlyMainContent:true,formats:[{type:'json',schema:FIRECRAWL_FIELDS_SCHEMA}]});
+    let raw=extracted.json;if(typeof raw==='string'){try{raw=JSON.parse(raw);}catch{raw={};}}if(!raw||typeof raw!=='object')raw={};
+    const sourceLink=String(extracted.metadata?.url||extracted.metadata?.sourceURL||candidateUrl).trim();
+    if(!firecrawlDomainAllowed(sourceLink,allowedHost))continue;
+    const title=String(raw.title||candidate.title||'').trim().slice(0,180),provider=String(raw.provider||source.provider||'').trim().slice(0,180);
+    if(!title)continue;
+    const classifiedCategory=discoveredCategory(raw.category,null),category=classifiedCategory||source.category;
+    const appRaw=String(raw.applicationLink||'').trim();let appUrl='';if(appRaw){try{const parsed=new URL(appRaw,candidateUrl);if(firecrawlDomainAllowed(parsed.toString(),applicationDomains))appUrl=parsed.toString();}catch{}}
+    const openingRaw=String(raw.openingDate||'').trim(),deadlineRaw=String(raw.closingDate||'').trim(),openingDate=feedDate(openingRaw),deadline=feedDate(deadlineRaw),deadlineTime=/^([01]\d|2[0-3]):[0-5]\d$/.test(String(raw.closingTime||''))?String(raw.closingTime):null;
+    const eligibility=String(raw.eligibility||'').trim().slice(0,1200),description=String(raw.description||candidate.description||'').trim().slice(0,1800),studyLevel=String(raw.studyLevel||'').trim().slice(0,180),review=[];
+    if(!provider)review.push('Provider name was not extracted; verify it from the official source.');
+    if(!eligibility)review.push('Eligibility was not stated or extracted; verify it from the official source.');
+    if(!description)review.push('Description was not stated or extracted; verify it from the official source.');
+    if(!classifiedCategory)review.push('Category was not confidently identified; confirm the configured source category.');
+    if(!appRaw)review.push('Application link was not stated; locate and verify the official application page.');else if(!appUrl)review.push('Extracted application link is outside the approved official-domain allowlist and was omitted; verify and add its official domain before use.');
+    if(openingRaw&&!openingDate)review.push('Opening date could not be verified in an accepted date format.');
+    if(deadlineRaw&&!deadline)review.push('Closing date could not be verified in an accepted date format.');
+    if(!deadline)review.push('Deadline not listed or not confidently extracted; verify before publishing.');
+    if(openingDate&&deadline&&deadline<openingDate)review.push('Closing date precedes opening date; verify both dates.');
+    const reviewText=review.join(' '),checked=sastDate(),stamp=nowIso(),duplicate=likelyDuplicate(title,provider,appUrl);
+    if(duplicate){const matched=db.prepare('SELECT id,official_url,origin FROM opportunities WHERE id=?').get(duplicate);if(matched&&appUrl&&normalizeOpportunityUrl(matched.official_url)===normalizeOpportunityUrl(appUrl)&&matched.origin==='automatic'){update.run(category,title,provider,eligibility,openingDate,deadline,deadlineTime,studyLevel,appUrl,sourceLink,checked,stamp,description,stamp,reviewText,duplicate);updated++;}else duplicates++;continue;}
+    insert.run(category,title,provider,eligibility,openingDate,deadline,deadlineTime,studyLevel,appUrl,sourceLink,checked,stamp,description,stamp,stamp,null,reviewText);imported++;processed++;
+  }
+  if(!candidates.length)return {imported,updated,duplicates};
+  if(processed===0&&imported===0&&updated===0&&duplicates===0)throw new Error('Firecrawl search returned no candidate pages that passed the official-domain and robots checks.');
+  return {imported,updated,duplicates};
+}
 async function runOpportunityDiscovery(trigger='manual'){
   refreshOpportunityStatuses();
   const started=nowIso(),result=db.prepare('INSERT INTO opportunity_discovery_runs(started_at,trigger) VALUES(?,?)').run(started,trigger),runId=Number(result.lastInsertRowid),sources=db.prepare('SELECT * FROM opportunity_sources WHERE enabled=1 ORDER BY id').all();let imported=0,updated=0,duplicates=0,errors=0;
@@ -624,8 +685,9 @@ function runScheduledOpportunityDiscovery(){
 }
 function validateOpportunitySource(body){
   const name=field(body,'name',120),provider=field(body,'provider',180),type=field(body,'sourceType',10),sourceUrl=field(body,'sourceUrl',2048),category=field(body,'category',40),termsConfirmed=isTrue(body.termsConfirmed),directProvider=body.directProvider!==false&&body.directProvider!=='false';
-  if(!name||!['rss','atom','json','website'].includes(type)||!validHttpsUrl(sourceUrl)||!OPPORTUNITY_CATEGORIES.includes(category)||!termsConfirmed)return {error:'Enter the source details and confirm that the provider permits this automated access.'};
+  if(!name||!['rss','atom','json','website','firecrawl'].includes(type)||!validHttpsUrl(sourceUrl)||!OPPORTUNITY_CATEGORIES.includes(category)||!termsConfirmed)return {error:'Enter the source details and confirm that the provider permits this automated access.'};
   const host=new URL(sourceUrl).hostname.toLowerCase();if(['localhost','127.0.0.1','::1'].includes(host)||host.endsWith('.local'))return {error:'Local source URLs are not allowed.'};
+  if(type==='firecrawl'&&(!directProvider||new URL(sourceUrl).pathname!=='/'||new URL(sourceUrl).search||new URL(sourceUrl).hash))return {error:'Firecrawl requires a direct provider and an official HTTPS domain root without a path or query.'};
   return {value:{name,provider,sourceType:type,sourceUrl,category,enabled:body.enabled!==false&&body.enabled!=='false',termsConfirmed,directProvider}};
 }
 function opportunitySourceRecord(row){return {id:row.id,name:row.name,provider:row.provider,sourceType:row.source_type,sourceUrl:row.source_url,category:row.category,enabled:Boolean(row.enabled),termsConfirmed:Boolean(row.terms_confirmed),directProvider:Boolean(row.direct_provider),lastAttemptedAt:row.last_attempted_at||'',lastSuccessAt:row.last_success_at||'',lastError:row.last_error||''};}
