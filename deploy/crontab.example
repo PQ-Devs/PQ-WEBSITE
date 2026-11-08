@@ -1,0 +1,4 @@
+# Use this only when the host provides a persistent shared SQLite file and a scheduler.
+# Run at 06:00 South Africa Standard Time on Mondays and Thursdays.
+CRON_TZ=Africa/Johannesburg
+0 6 * * 1,4 cd /opt/pq-tutor && node --env-file=/etc/pq-tutor/pq-tutor.env server.js --discover-opportunities >> /var/log/pq-tutor-opportunities.log 2>&1

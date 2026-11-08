@@ -5,13 +5,15 @@ const http = require('node:http');
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
+const dns = require('node:dns').promises;
+const { isIP } = require('node:net');
 const { promisify } = require('node:util');
 const { DatabaseSync } = require('node:sqlite');
 
 const scrypt = promisify(crypto.scrypt);
 const ROOT = __dirname;
 const DB_FILE = path.resolve(process.env.PQ_DATABASE_PATH || path.join(ROOT, 'data', 'pq-tutor.sqlite'));
-const PORT = Number(process.env.PQ_PORT || 3000);
+const PORT = Number(process.env.PQ_PORT || process.env.PORT || 3000);
 const HOST = process.env.PQ_HOST || '127.0.0.1';
 const SESSION_HOURS = 12;
 const MAX_BODY_BYTES = 128 * 1024;
@@ -103,19 +105,51 @@ db.exec(`
   CREATE INDEX IF NOT EXISTS account_events_target ON account_events(target_id,created_at);
   CREATE TABLE IF NOT EXISTS opportunities (
     id INTEGER PRIMARY KEY,
-    category TEXT NOT NULL CHECK(category IN ('Bursary','University','Learnership','Certification')),
+    category TEXT NOT NULL CHECK(category IN ('Bursary','University','College','Learnership','Apprenticeship','Internship','Certification')),
     title TEXT NOT NULL,
     provider TEXT NOT NULL,
     eligibility TEXT NOT NULL,
-    opening_date TEXT NOT NULL,
-    deadline TEXT NOT NULL,
-    status TEXT NOT NULL,
+    opening_date TEXT,
+    deadline TEXT,
+    deadline_time TEXT,
+    study_level TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL CHECK(status IN ('draft','pending_review','published','closed','expired')),
     official_url TEXT NOT NULL,
+    source_url TEXT,
     last_checked TEXT NOT NULL,
+    discovered_at TEXT,
     description TEXT NOT NULL,
     is_sample INTEGER NOT NULL DEFAULT 0,
+    origin TEXT NOT NULL DEFAULT 'manual' CHECK(origin IN ('manual','automatic')),
+    review_reason TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS opportunity_sources (
+    id INTEGER PRIMARY KEY,
+    name TEXT NOT NULL,
+    provider TEXT NOT NULL DEFAULT '',
+    source_type TEXT NOT NULL CHECK(source_type IN ('rss','atom','json','website')),
+    source_url TEXT NOT NULL UNIQUE,
+    category TEXT NOT NULL CHECK(category IN ('Bursary','University','College','Learnership','Apprenticeship','Internship','Certification')),
+    enabled INTEGER NOT NULL DEFAULT 1,
+    terms_confirmed INTEGER NOT NULL DEFAULT 0,
+    direct_provider INTEGER NOT NULL DEFAULT 1,
+    last_attempted_at TEXT,
+    last_success_at TEXT,
+    last_error TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS opportunity_discovery_state (
+    id INTEGER PRIMARY KEY CHECK(id=1),
+    last_scheduled_slot TEXT
+  );
+  INSERT OR IGNORE INTO opportunity_discovery_state(id,last_scheduled_slot) VALUES(1,NULL);
+  CREATE TABLE IF NOT EXISTS opportunity_discovery_runs (
+    id INTEGER PRIMARY KEY, started_at TEXT NOT NULL, finished_at TEXT,
+    source_count INTEGER NOT NULL DEFAULT 0, imported_count INTEGER NOT NULL DEFAULT 0,
+    error_count INTEGER NOT NULL DEFAULT 0, trigger TEXT NOT NULL
   );
   CREATE TABLE IF NOT EXISTS email_previews (
     id INTEGER PRIMARY KEY,
@@ -176,6 +210,52 @@ function migrateSchema() {
   addColumn('notices','is_sample','INTEGER NOT NULL DEFAULT 1');
   addColumn('notices','updated_at','TEXT');
   addColumn('schedules','is_sample','INTEGER NOT NULL DEFAULT 1');
+  const opportunitySql=db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='opportunities'").get()?.sql||'';
+  if(!opportunitySql.includes("'College'")||!opportunitySql.includes("'pending_review'")){
+    db.exec(`BEGIN IMMEDIATE;
+      CREATE TABLE opportunities_new (
+        id INTEGER PRIMARY KEY,
+        category TEXT NOT NULL CHECK(category IN ('Bursary','University','College','Learnership','Apprenticeship','Internship','Certification')),
+        title TEXT NOT NULL, provider TEXT NOT NULL, eligibility TEXT NOT NULL,
+        opening_date TEXT, deadline TEXT, deadline_time TEXT, study_level TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL CHECK(status IN ('draft','pending_review','published','closed','expired')),
+        official_url TEXT NOT NULL, source_url TEXT, last_checked TEXT NOT NULL, discovered_at TEXT,
+        description TEXT NOT NULL, is_sample INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+      );
+      INSERT INTO opportunities_new(id,category,title,provider,eligibility,opening_date,deadline,status,official_url,source_url,last_checked,description,is_sample,created_at,updated_at)
+      SELECT id,category,title,provider,eligibility,opening_date,NULLIF(deadline,''),
+        CASE WHEN lower(status) IN ('draft','pending_review','published','closed','expired') THEN lower(status)
+             WHEN is_sample=1 THEN 'published' ELSE 'pending_review' END,
+        official_url,official_url,last_checked,description,is_sample,created_at,updated_at FROM opportunities;
+      DROP TABLE opportunities;
+      ALTER TABLE opportunities_new RENAME TO opportunities;
+      COMMIT;`);
+  }
+  addColumn('opportunities','deadline_time','TEXT');
+  addColumn('opportunities','study_level',"TEXT NOT NULL DEFAULT ''");
+  addColumn('opportunities','source_url','TEXT');
+  addColumn('opportunities','discovered_at','TEXT');
+  addColumn('opportunities','duplicate_of','INTEGER REFERENCES opportunities(id) ON DELETE SET NULL');
+  addColumn('opportunities','origin',"TEXT NOT NULL DEFAULT 'manual'");
+  addColumn('opportunities','review_reason',"TEXT NOT NULL DEFAULT ''");
+  addColumn('opportunity_sources','terms_confirmed','INTEGER NOT NULL DEFAULT 0');
+  addColumn('opportunity_sources','direct_provider','INTEGER NOT NULL DEFAULT 1');
+  const sourceSql=db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='opportunity_sources'").get()?.sql||'';
+  if(!sourceSql.includes("'website'"))db.exec(`BEGIN IMMEDIATE;
+    CREATE TABLE opportunity_sources_new (
+      id INTEGER PRIMARY KEY, name TEXT NOT NULL, provider TEXT NOT NULL DEFAULT '',
+      source_type TEXT NOT NULL CHECK(source_type IN ('rss','atom','json','website')),
+      source_url TEXT NOT NULL UNIQUE,
+      category TEXT NOT NULL CHECK(category IN ('Bursary','University','College','Learnership','Apprenticeship','Internship','Certification')),
+      enabled INTEGER NOT NULL DEFAULT 1, terms_confirmed INTEGER NOT NULL DEFAULT 0, direct_provider INTEGER NOT NULL DEFAULT 1,
+      last_attempted_at TEXT, last_success_at TEXT, last_error TEXT,
+      created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+    );
+    INSERT INTO opportunity_sources_new SELECT id,name,provider,source_type,source_url,category,enabled,terms_confirmed,direct_provider,last_attempted_at,last_success_at,last_error,created_at,updated_at FROM opportunity_sources;
+    DROP TABLE opportunity_sources;
+    ALTER TABLE opportunity_sources_new RENAME TO opportunity_sources;
+    COMMIT;`);
   const applied=db.prepare('SELECT 1 FROM app_migrations WHERE version=1').get();
   if(!applied){
     db.exec("DELETE FROM resources WHERE grade IS NULL OR NOT ((grade BETWEEN 8 AND 9 AND subject='Mathematics') OR (grade BETWEEN 10 AND 12 AND subject IN ('Mathematics','Physical Sciences')))");
@@ -233,10 +313,10 @@ function seedSampleContent() {
   if(!db.prepare('SELECT 1 FROM opportunities LIMIT 1').get()){
     const op=db.prepare('INSERT INTO opportunities(category,title,provider,eligibility,opening_date,deadline,status,official_url,last_checked,description,is_sample,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,1,?,?)');
     const examples=[
-      ['Bursary','Example study fund listing','Example provider','Grades 10–12 · Example eligibility','Example only — no real opening date','Example only — no real deadline','Fictional sample listing','https://example.org/bursary','Example only','Illustrative example showing the fields learners may want to check.'],
-      ['University','Example university open day','Example university','Grades 11–12 · Example eligibility','Example only — no real opening date','Example only — no real deadline','Fictional sample listing','https://example.org/open-day','Example only','Illustrative university information listing; verify real dates with the institution.'],
-      ['Learnership','Example digital learnership','Example training provider','Grade 12 · Example eligibility','Example only — no real opening date','Example only — no real deadline','Fictional sample listing','https://example.org/learnership','Example only','Illustrative learnership listing; eligibility and dates are not real.'],
-      ['Certification','Example Grade 12 certificate programme','Example programme provider','Grade 12 · Example eligibility','Example only — no real opening date','Example only — no real deadline','Fictional sample listing','https://example.org/certificate','Example only','Illustrative certification programme; verify details with the official provider.']
+      ['Bursary','Example study fund listing','Example provider','Grades 10–12 · Example eligibility','Example only — no real opening date','Example only — no real deadline','published','https://example.org/bursary','Example only','Illustrative example showing the fields learners may want to check.'],
+      ['University','Example university open day','Example university','Grades 11–12 · Example eligibility','Example only — no real opening date','Example only — no real deadline','published','https://example.org/open-day','Example only','Illustrative university information listing; verify real dates with the institution.'],
+      ['Learnership','Example digital learnership','Example training provider','Grade 12 · Example eligibility','Example only — no real opening date','Example only — no real deadline','published','https://example.org/learnership','Example only','Illustrative learnership listing; eligibility and dates are not real.'],
+      ['Certification','Example Grade 12 certificate programme','Example programme provider','Grade 12 · Example eligibility','Example only — no real opening date','Example only — no real deadline','published','https://example.org/certificate','Example only','Illustrative certification programme; verify details with the official provider.']
     ];
     for(const row of examples){const stamp=nowIso();op.run(...row,stamp,stamp);}
   }
@@ -379,12 +459,12 @@ async function readMultipart(req) {
 }
 function parseGrade(value,allowAll=false){if(allowAll&&String(value)==='all')return null;const grade=Number(value);return Number.isInteger(grade)&&grade>=8&&grade<=12?grade:NaN;}
 function subjectAllowed(grade,subject){return (grade===8||grade===9)?subject==='Mathematics':['Mathematics','Physical Sciences'].includes(subject);}
-function validHttpsUrl(value){if(typeof value!=='string'||value.length>2048)return false;try{return new URL(value).protocol==='https:';}catch{return false;}}
+function validHttpsUrl(value){if(typeof value!=='string'||value.length>2048)return false;try{const u=new URL(value);return u.protocol==='https:'&&!u.username&&!u.password&&Boolean(u.hostname);}catch{return false;}}
 function resourceRecord(row){return {id:row.id,title:row.title,subject:row.subject,summary:row.summary,grade:row.grade,topic:row.topic,kind:row.kind,status:row.status,isSample:Boolean(row.is_sample),externalUrl:row.external_url||'',fileName:row.file_name||'',fileSize:row.file_size||0,mimeType:row.mime_type||'',hasFile:Boolean(row.storage_name),content:row.content||''};}
 function scheduleRecord(row){return {id:row.id,day:row.day,time:row.time,focus:row.focus,format:row.format,gradeMin:row.grade_min,gradeMax:row.grade_max,isSample:Boolean(row.is_sample)};}
 function noticeRecord(row){return {id:row.id,title:row.title,body:row.body,grade:row.grade,audience:row.audience,status:row.status,isSample:Boolean(row.is_sample),createdAt:row.created_at,updatedAt:row.updated_at||row.created_at};}
-function opportunityRecord(row){return {id:row.id,category:row.category,title:row.title,provider:row.provider,eligibility:row.eligibility,openingDate:row.opening_date,deadline:row.deadline,status:row.status,officialLink:row.official_url,lastChecked:row.last_checked,description:row.description,isSample:Boolean(row.is_sample),createdAt:row.created_at,updatedAt:row.updated_at};}
-function publicOpportunityRow(row){const o=opportunityRecord(row);return o;}
+function opportunityRecord(row){return {id:row.id,category:row.category,title:row.title,provider:row.provider,eligibility:row.eligibility,openingDate:row.opening_date||'',deadline:row.deadline||'',deadlineTime:row.deadline_time||'',studyLevel:row.study_level||'',status:row.status,officialLink:row.official_url,sourceLink:row.source_url||'',lastChecked:row.last_checked,discoveredAt:row.discovered_at||'',duplicateOf:row.duplicate_of||null,origin:row.origin||'manual',reviewReason:row.review_reason||'',description:row.description,isSample:Boolean(row.is_sample),createdAt:row.created_at,updatedAt:row.updated_at};}
+function publicOpportunityRow(row){const o=opportunityRecord(row);delete o.duplicateOf;return o;}
 function field(body,name,max=3000){return typeof body[name]==='string'?body[name].trim().slice(0,max):'';}
 function isTrue(value){return value===true||value==='true'||value==='on'||value==='1';}
 function validKind(kind){return ['textbook','past_paper','video'].includes(kind);}
@@ -415,12 +495,149 @@ function validateNotice(body){
   return {value:{title,body:text,grade,audience:'learners_parents',status,isSample:isTrue(body.isSample)}};
 }
 function validateOpportunity(body){
-  const category=field(body,'category',40),title=field(body,'title',180),provider=field(body,'provider',180),eligibility=field(body,'eligibility',600),openingDate=field(body,'openingDate',120),deadline=field(body,'deadline',120),status=field(body,'status',100),officialLink=field(body,'officialLink',2048),lastChecked=field(body,'lastChecked',120),description=field(body,'description',1200),isSample=isTrue(body.isSample);
-  if(!['Bursary','University','Learnership','Certification'].includes(category)||!title||!provider||!eligibility||!openingDate||!deadline||!status||!description||!validHttpsUrl(officialLink)||!lastChecked)return {error:'Complete every opportunity field and use an HTTPS official link.'};
-  if(!isSample&&(!validDate(openingDate)||!validDate(deadline)||!validDate(lastChecked)))return {error:'For a live listing, opening, deadline, and last checked must be valid dates. Mark unverified listings as samples.'};
-  const example=(v)=>isSample&&!/(example|sample|not real|fictional)/i.test(v)?`Example only: ${v}`:v;
-  return {value:{category,title,provider,eligibility,openingDate:example(openingDate),deadline:example(deadline),status:isSample&&!/(example|sample|fictional)/i.test(status)?`Example listing — ${status}`:status,officialLink,lastChecked:isSample?example(lastChecked):lastChecked,description,isSample}};
+  const category=field(body,'category',40),title=field(body,'title',180),provider=field(body,'provider',180),eligibility=field(body,'eligibility',1200),openingDate=field(body,'openingDate',10),deadline=field(body,'deadline',10),deadlineTime=field(body,'deadlineTime',5),studyLevel=field(body,'studyLevel',180),status=field(body,'status',30),officialLink=field(body,'officialLink',2048),sourceLink=field(body,'sourceLink',2048),lastChecked=field(body,'lastChecked',40),description=field(body,'description',2000),isSample=isTrue(body.isSample);
+  const categories=['Bursary','University','College','Learnership','Apprenticeship','Internship','Certification'],statuses=['draft','pending_review','published','closed','expired'];
+  if(!categories.includes(category)||!title||!provider||!eligibility||!description||!validHttpsUrl(officialLink)||!statuses.includes(status))return {error:'Enter a title, category, provider, description, eligibility, valid HTTPS application link, and valid status.'};
+  if(openingDate&&!validDate(openingDate))return {error:'Opening date must be a valid YYYY-MM-DD date.'};
+  if(deadline&&!validDate(deadline))return {error:'Closing date must be a valid YYYY-MM-DD date, or leave it blank if no deadline is listed.'};
+  if(openingDate&&deadline&&deadline<openingDate)return {error:'Closing date cannot be before the opening date.'};
+  if(deadlineTime&&(!deadline||!/^([01]\d|2[0-3]):[0-5]\d$/.test(deadlineTime)))return {error:'Closing time must use 24-hour HH:MM and requires a closing date.'};
+  if(!lastChecked||!validDate(lastChecked))return {error:'Last checked must be a valid YYYY-MM-DD date.'};
+  if(lastChecked>sastDate())return {error:'Last checked cannot be a future date.'};
+  if(sourceLink&&!validHttpsUrl(sourceLink))return {error:'Source link must use HTTPS.'};
+  return {value:{category,title,provider,eligibility,openingDate:openingDate||null,deadline:deadline||null,deadlineTime:deadlineTime||null,studyLevel,status,officialLink,sourceLink:sourceLink||null,lastChecked,description,isSample}};
 }
+const OPPORTUNITY_CATEGORIES=['Bursary','University','College','Learnership','Apprenticeship','Internship','Certification'];
+function sastParts(date=new Date()){
+  const parts=new Intl.DateTimeFormat('en-CA',{timeZone:'Africa/Johannesburg',year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',hourCycle:'h23'}).formatToParts(date);
+  return Object.fromEntries(parts.filter(p=>p.type!=='literal').map(p=>[p.type,p.value]));
+}
+function sastDate(date=new Date()){const p=sastParts(date);return `${p.year}-${p.month}-${p.day}`;}
+function normalizeOpportunityUrl(raw){try{const u=new URL(raw);u.hash='';u.hostname=u.hostname.toLowerCase();for(const k of [...u.searchParams.keys()])if(/^utm_/i.test(k)||['ref','source','fbclid','gclid'].includes(k.toLowerCase()))u.searchParams.delete(k);if(u.pathname.length>1)u.pathname=u.pathname.replace(/\/+$/,'');return u.toString().replace(/\/$/,'');}catch{return '';}}
+function normalizedWords(s){return String(s||'').toLowerCase().normalize('NFKD').replace(/[^a-z0-9]+/g,' ').trim().split(/\s+/).filter(w=>w.length>2);}
+function likelyDuplicate(title,provider,url){
+  const normalizedUrl=normalizeOpportunityUrl(url);
+  const rows=db.prepare('SELECT id,title,provider,official_url,origin FROM opportunities').all();
+  for(const row of rows){
+    if(normalizedUrl&&normalizeOpportunityUrl(row.official_url)===normalizedUrl)return row.id;
+    const oldProvider=normalizedWords(row.provider).join(' '),newProvider=normalizedWords(provider).join(' ');
+    if(!oldProvider||!newProvider||oldProvider!==newProvider)continue;
+    const a=new Set(normalizedWords(title)),b=new Set(normalizedWords(row.title));
+    const overlap=[...a].filter(x=>b.has(x)).length/Math.max(1,Math.min(a.size,b.size));
+    if(overlap>=0.75)return row.id;
+  }
+  return null;
+}
+const robotsCache=new Map();
+async function robotsAllowed(sourceUrl){
+  const u=new URL(sourceUrl),origin=u.origin,now=Date.now();let cached=robotsCache.get(origin);
+  if(!cached||cached.until<now){
+    const robotsUrl=`${origin}/robots.txt`;let response;
+    try{response=await fetch(robotsUrl,{redirect:'error',signal:AbortSignal.timeout(8000),headers:{'User-Agent':'PQ-Tutor-Opportunity-Discovery/1.0','Accept':'text/plain'}});}catch{throw new Error('Could not verify robots.txt; source check skipped.');}
+    let text='';if(response.status===404)text='';else if(!response.ok)throw new Error(`Could not verify robots.txt (HTTP ${response.status}); source check skipped.`);else{if(Number(response.headers.get('content-length'))>262144)throw new Error('robots.txt exceeded the 256 KB check limit; source check skipped.');text=await response.text();if(text.length>262144)throw new Error('robots.txt exceeded the 256 KB check limit; source check skipped.');}
+    cached={until:now+60*60*1000,groups:[]};let group=null;
+    for(const raw of text.split(/\r?\n/)){const line=raw.replace(/\s*#.*$/,'').trim();if(!line)continue;const i=line.indexOf(':');if(i<0)continue;const key=line.slice(0,i).trim().toLowerCase(),value=line.slice(i+1).trim();if(key==='user-agent'){if(!group||group.rules.length)cached.groups.push(group={agents:[],rules:[]});group.agents.push(value.toLowerCase());}else if(['allow','disallow'].includes(key)&&group&&value)group.rules.push({allow:key==='allow',path:value});}
+    robotsCache.set(origin,cached);
+  }
+  const pathAndQuery=u.pathname+u.search,groups=cached.groups,bot='pq-tutor-opportunity-discovery/1.0',matchedGroups=groups.filter(g=>g.agents.some(a=>a!=='*'&&bot.includes(a))),bestAgentLength=matchedGroups.reduce((n,g)=>Math.max(n,...g.agents.filter(a=>a!=='*').map(a=>a.length)),0),matching=matchedGroups.filter(g=>g.agents.some(a=>a!=='*'&&a.length===bestAgentLength&&bot.includes(a)));
+  const applicable=matching.length?matching:groups.filter(g=>g.agents.includes('*')),rules=applicable.flatMap(g=>g.rules).filter(r=>{const escaped=r.path.replace(/[.+?^${}()|[\]\\]/g,'\\$&').replace(/\*/g,'.*').replace(/\$$/,'$');return new RegExp(`^${escaped}`).test(pathAndQuery)}).sort((a,b)=>b.path.replace(/[\*$]/g,'').length-a.path.replace(/[\*$]/g,'').length||(a.allow===b.allow?0:a.allow?-1:1));
+  if(rules[0]&&!rules[0].allow)throw new Error('robots.txt disallows this source path; source check skipped.');
+}
+function xmlDecode(value){return String(value||'').replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g,'$1').replace(/&amp;/g,'&').replace(/&lt;/g,'<').replace(/&gt;/g,'>').replace(/&quot;/g,'"').replace(/&#39;|&apos;/g,"'").replace(/&#(\d+);/g,(_,n)=>String.fromCodePoint(Number(n))).replace(/&#x([\da-f]+);/gi,(_,n)=>String.fromCodePoint(parseInt(n,16))).trim();}
+function tagValue(block,names){for(const name of names){const re=new RegExp(`<${name}(?:\\s[^>]*)?>([\\s\\S]*?)<\\/${name}\\s*>`,'i'),m=block.match(re);if(m)return xmlDecode(m[1].replace(/<[^>]+>/g,' '));}return '';}
+function linkValue(block,names=['link','application_url','applicationUrl','applyUrl']){for(const name of names){const re=new RegExp(`<${name}\\b([^>]*)>([\\s\\S]*?)<\\/${name}\\s*>|<${name}\\b([^>]*)\\/>`,'i'),m=block.match(re);if(m){const attrs=m[1]||m[3]||'',href=attrs.match(/href=["']([^"']+)/i)?.[1];return href||xmlDecode((m[2]||'').replace(/<[^>]+>/g,''));}}return '';}
+function feedItems(text,type){
+  if(type==='website'){
+    const entities=[];
+    for(const match of text.matchAll(/<script\b[^>]*type=["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script\s*>/gi)){
+      try{const parsed=JSON.parse(match[1].trim());const visit=(value,listed=false)=>{if(Array.isArray(value)){for(const item of value)visit(item,listed);return;}if(!value||typeof value!=='object')return;if(value['@graph'])visit(value['@graph']);if(value.itemListElement){for(const entry of value.itemListElement)visit(entry.item||entry,true);}const types=Array.isArray(value['@type'])?value['@type']:[value['@type']];if(types.some(t=>typeof t==='string'&&(['JobPosting','EducationalOccupationalProgram'].includes(t)||t.endsWith('/JobPosting')||t.endsWith('/EducationalOccupationalProgram')))||listed&&(value.name||value.title))entities.push(value);};visit(parsed);}catch{}
+    }
+    return entities.map(x=>{const organization=x.hiringOrganization||x.provider||x.organization||{},name=typeof organization==='string'?organization:organization.name||'';const app=typeof x.url==='string'?x.url:(x.applicationUrl||x.applyUrl||'');const asText=value=>typeof value==='string'?value:typeof value?.name==='string'?value.name:'';return {title:asText(x.title||x.name),provider:asText(name),description:asText(x.description),eligibility:asText(x.eligibility||x.qualifications),studyLevel:asText(x.studyLevel),sourceUrl:asText(x.url),officialUrl:asText(x.applicationUrl||x.applyUrl||app),openingDate:asText(x.openingDate),deadline:asText(x.validThrough||x.deadline||x.closingDate),deadlineTime:asText(x.deadlineTime)};});
+  }
+  if(type==='json'){
+    const data=JSON.parse(text),items=Array.isArray(data)?data:(data.items||data.opportunities||data.results||[]);
+    return items.filter(x=>x&&typeof x==='object').map(x=>({title:String(x.title||''),provider:String(x.provider||x.organization||x.author||''),description:String(x.description||x.summary||''),eligibility:String(x.eligibility||''),studyLevel:String(x.studyLevel||x.gradeLevel||''),sourceUrl:String(x.source_url||x.sourceUrl||x.url||x.link||''),officialUrl:String(x.application_url||x.applicationUrl||x.applyUrl||x.application_link||x.source_url||x.sourceUrl||x.url||x.link||''),category:String(x.category||''),openingDate:String(x.opening_date||x.openingDate||''),deadline:String(x.deadline||x.closing_date||x.closingDate||x.applicationDeadline||''),deadlineTime:String(x.deadline_time||x.deadlineTime||'')}));
+  }
+  const blocks=text.match(type==='atom'?/<entry\b[\s\S]*?<\/entry>/gi:/<item\b[\s\S]*?<\/item>/gi)||[];
+  return blocks.map(b=>{const sourceUrl=linkValue(b,type==='atom'?['link']:['link'])||b.match(/<link\b[^>]*href=["']([^"']+)/i)?.[1]||'';return {title:tagValue(b,['title']),provider:tagValue(b,['provider','author','dc:creator']),description:tagValue(b,['description','summary','content:encoded','content']),eligibility:tagValue(b,['eligibility']),studyLevel:tagValue(b,['studyLevel','gradeLevel']),category:tagValue(b,['category']),sourceUrl,officialUrl:linkValue(b,['application_url','applicationUrl','applyUrl'])||sourceUrl,openingDate:tagValue(b,['opening_date','openingDate']),deadline:tagValue(b,['deadline','closing_date','closingDate','applicationDeadline']),deadlineTime:tagValue(b,['deadline_time','deadlineTime'])};});
+}
+function discoveredCategory(value,fallback){const text=String(value||'').toLowerCase();if(/bursar|scholarship|education grant/.test(text))return 'Bursary';if(/university/.test(text))return 'University';if(/college|tvet/.test(text))return 'College';if(/learnership/.test(text))return 'Learnership';if(/apprentice|artisan/.test(text))return 'Apprenticeship';if(/internship|intern\b/.test(text))return 'Internship';if(/certification|certificate|skills programme|skills program/.test(text))return 'Certification';if(text)return null;return fallback;}
+function feedDate(value){if(!value)return null;const raw=String(value).trim(),iso=raw.match(/^(20\d{2}-\d{2}-\d{2})(?:$|T)/);if(iso&&validDate(iso[1])){if(raw===iso[1])return iso[1];const d=new Date(raw);return Number.isNaN(d.getTime())?null:sastDate(d);}if(!/^[A-Za-z]{3},?\s+\d{1,2}\s+[A-Za-z]{3}\s+20\d{2}\b/.test(raw))return null;const d=new Date(raw);return Number.isNaN(d.getTime())?null:sastDate(d);}
+async function publicSourceUrl(raw){
+  if(!validHttpsUrl(raw))throw new Error('Only HTTPS source URLs are allowed.');
+  const u=new URL(raw);if(u.username||u.password||['localhost','127.0.0.1','::1'].includes(u.hostname.toLowerCase())||u.hostname.endsWith('.local'))throw new Error('Local or credentialed source URLs are not allowed.');
+  const privateAddress=value=>{let address=value.toLowerCase();if(address.includes('::ffff:'))address=address.slice(address.lastIndexOf(':')+1);if(isIP(address)===4){const [a,b]=address.split('.').map(Number);return a===0||a===10||a===127||a>=224||a===169&&b===254||a===172&&b>=16&&b<=31||a===192&&b===168||a===100&&b>=64&&b<=127||a===198&&(b===18||b===19);}return address==='::'||address==='::1'||address.startsWith('fc')||address.startsWith('fd')||address.startsWith('fe8')||address.startsWith('fe9')||address.startsWith('fea')||address.startsWith('feb')||address.startsWith('ff')||address.startsWith('2001:db8:');};
+  if(isIP(u.hostname.replace(/^\[|\]$/g,''))){if(privateAddress(u.hostname.replace(/^\[|\]$/g,'')))throw new Error('Private network source URLs are not allowed.');}
+  else {const addresses=await dns.lookup(u.hostname,{all:true}).catch(()=>[]);if(!addresses.length)throw new Error('Source hostname could not be resolved.');for(const {address} of addresses)if(privateAddress(address))throw new Error('Private network source URLs are not allowed.');}
+  return u.toString();
+}
+async function fetchOpportunitySource(source){
+  if(!source.terms_confirmed)throw new Error('Confirm source terms and automated-access permission before enabling discovery.');
+  const sourceUrl=await publicSourceUrl(source.source_url);await robotsAllowed(sourceUrl);const response=await fetch(sourceUrl,{redirect:'error',signal:AbortSignal.timeout(12000),headers:{'User-Agent':'PQ-Tutor-Opportunity-Discovery/1.0','Accept':source.source_type==='json'?'application/json, application/feed+json':source.source_type==='website'?'text/html, application/xhtml+xml':'application/atom+xml, application/rss+xml, application/xml, text/xml'}});
+  if(!response.ok)throw new Error(`Source returned HTTP ${response.status}.`);
+  if(Number(response.headers.get('content-length'))>1_500_000)throw new Error('Source response exceeded the 1.5 MB limit.');
+  const reader=response.body.getReader(),chunks=[];let size=0;while(true){const part=await reader.read();if(part.done)break;size+=part.value.byteLength;if(size>1_500_000){await reader.cancel();throw new Error('Source response exceeded the 1.5 MB limit.');}chunks.push(part.value);}const text=new TextDecoder().decode(Buffer.concat(chunks.map(c=>Buffer.from(c))));
+  const items=feedItems(text,source.source_type);if(!items.length)throw new Error('No feed items were found in the configured source.');
+  const stamp=nowIso(),checked=sastDate();
+  const insert=db.prepare(`INSERT INTO opportunities(category,title,provider,eligibility,opening_date,deadline,deadline_time,study_level,status,official_url,source_url,last_checked,discovered_at,description,is_sample,created_at,updated_at,duplicate_of,origin,review_reason) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,0,?,?,?,'automatic',?)`);
+  const update=db.prepare(`UPDATE opportunities SET category=?,title=?,provider=?,eligibility=?,opening_date=?,deadline=?,deadline_time=?,study_level=?,status=CASE WHEN status IN ('closed','expired','draft') THEN status ELSE ? END,official_url=?,source_url=?,last_checked=?,discovered_at=COALESCE(discovered_at,?),description=?,updated_at=?,review_reason=? WHERE id=? AND origin='automatic'`);
+  let imported=0,updated=0,duplicates=0;
+  for(const item of items.slice(0,150)){
+    const title=String(item.title||'').trim().slice(0,180),provider=String(item.provider||source.provider||'').trim().slice(0,180),appRaw=String(item.officialUrl||'').trim(),sourceRaw=String(item.sourceUrl||'').trim();let appUrl='',itemSource='';try{appUrl=new URL(appRaw||source.source_url,source.source_url).toString();itemSource=new URL(sourceRaw||source.source_url,source.source_url).toString();}catch{}
+    if(!title||!validHttpsUrl(appUrl)||!validHttpsUrl(itemSource))continue;
+    const category=discoveredCategory(item.category,source.category);if(!category)continue;
+    const openingDate=feedDate(item.openingDate),deadline=feedDate(item.deadline),time=/^([01]\d|2[0-3]):[0-5]\d$/.test(item.deadlineTime)?item.deadlineTime:null;
+    if((item.openingDate&&!openingDate)||(item.deadline&&!deadline))continue;
+    if(openingDate&&deadline&&deadline<openingDate)continue;
+    const eligibility=String(item.eligibility||'').replace(/<[^>]*>/g,' ').replace(/\s+/g,' ').trim().slice(0,1200),studyLevel=String(item.studyLevel||'').trim().slice(0,180),description=String(item.description||'').replace(/<[^>]*>/g,' ').replace(/\s+/g,' ').trim().slice(0,1800),reviewReason=[];
+    if(!provider)reviewReason.push('Provider is not stated in the feed; verify it from the source.');
+    if(!appRaw)reviewReason.push('No direct application URL is stated in the feed; verify the official application page.');
+    if(!eligibility)reviewReason.push('Eligibility is not stated in the feed; verify it from the original provider.');
+    if(!description)reviewReason.push('Description is not stated in the feed; verify details from the original provider.');
+    if(!source.direct_provider)reviewReason.push('This is an aggregator feed; verify the original provider and direct application link before publishing.');
+    const reviewText=reviewReason.join(' '),status=reviewText?'pending_review':'published';
+    const duplicate=likelyDuplicate(title,provider,appUrl);
+    if(duplicate){
+      const matched=db.prepare('SELECT id,official_url,origin FROM opportunities WHERE id=?').get(duplicate);
+      if(matched&&normalizeOpportunityUrl(matched.official_url)===normalizeOpportunityUrl(appUrl)&&matched.origin==='automatic'){
+        update.run(category,title,provider,eligibility,openingDate,deadline,time,studyLevel,status,appUrl,itemSource,checked,stamp,description,stamp,reviewText,duplicate);updated++;continue;
+      }
+      duplicates++;continue;
+    }
+    insert.run(category,title,provider,eligibility,openingDate,deadline,time,studyLevel,status,appUrl,itemSource,checked,stamp,description,stamp,stamp,null,reviewText);imported++;
+  }
+  return {imported,updated,duplicates};
+}
+async function runOpportunityDiscovery(trigger='manual'){
+  refreshOpportunityStatuses();
+  const started=nowIso(),result=db.prepare('INSERT INTO opportunity_discovery_runs(started_at,trigger) VALUES(?,?)').run(started,trigger),runId=Number(result.lastInsertRowid),sources=db.prepare('SELECT * FROM opportunity_sources WHERE enabled=1 ORDER BY id').all();let imported=0,updated=0,duplicates=0,errors=0;
+  for(const source of sources){const attempted=nowIso();try{const counts=await fetchOpportunitySource(source);imported+=counts.imported;updated+=counts.updated;duplicates+=counts.duplicates;db.prepare('UPDATE opportunity_sources SET last_attempted_at=?,last_success_at=?,last_error=NULL,updated_at=? WHERE id=?').run(attempted,nowIso(),nowIso(),source.id);}catch(error){errors++;db.prepare('UPDATE opportunity_sources SET last_attempted_at=?,last_error=?,updated_at=? WHERE id=?').run(attempted,String(error.message||'Source check failed.').slice(0,500),nowIso(),source.id);}}
+  db.prepare('UPDATE opportunity_discovery_runs SET finished_at=?,source_count=?,imported_count=?,error_count=? WHERE id=?').run(nowIso(),sources.length,imported,errors,runId);
+  return {runId,sourceCount:sources.length,importedCount:imported,updatedCount:updated,duplicateCount:duplicates,errorCount:errors,finishedAt:nowIso()};
+}
+function runScheduledOpportunityDiscovery(){
+  const p=sastParts(),day=new Date(`${p.year}-${p.month}-${p.day}T12:00:00+02:00`).getDay(),days=(process.env.PQ_OPPORTUNITY_RUN_DAYS||'1,4').split(',').map(Number),at=(process.env.PQ_OPPORTUNITY_RUN_TIME||'06:00').split(':'),slot=`${p.year}-${p.month}-${p.day}`;
+  if(!days.includes(day)||Number(p.hour)!==Number(at[0])||Number(p.minute)<Number(at[1]))return;
+  const state=db.prepare('SELECT last_scheduled_slot FROM opportunity_discovery_state WHERE id=1').get();if(state?.last_scheduled_slot===slot)return;
+  db.prepare('UPDATE opportunity_discovery_state SET last_scheduled_slot=? WHERE id=1').run(slot);
+  runOpportunityDiscovery('scheduled').catch(error=>console.error('Scheduled opportunity discovery failed:',error.message));
+}
+function validateOpportunitySource(body){
+  const name=field(body,'name',120),provider=field(body,'provider',180),type=field(body,'sourceType',10),sourceUrl=field(body,'sourceUrl',2048),category=field(body,'category',40),termsConfirmed=isTrue(body.termsConfirmed),directProvider=body.directProvider!==false&&body.directProvider!=='false';
+  if(!name||!['rss','atom','json','website'].includes(type)||!validHttpsUrl(sourceUrl)||!OPPORTUNITY_CATEGORIES.includes(category)||!termsConfirmed)return {error:'Enter the source details and confirm that the provider permits this automated access.'};
+  const host=new URL(sourceUrl).hostname.toLowerCase();if(['localhost','127.0.0.1','::1'].includes(host)||host.endsWith('.local'))return {error:'Local source URLs are not allowed.'};
+  return {value:{name,provider,sourceType:type,sourceUrl,category,enabled:body.enabled!==false&&body.enabled!=='false',termsConfirmed,directProvider}};
+}
+function opportunitySourceRecord(row){return {id:row.id,name:row.name,provider:row.provider,sourceType:row.source_type,sourceUrl:row.source_url,category:row.category,enabled:Boolean(row.enabled),termsConfirmed:Boolean(row.terms_confirmed),directProvider:Boolean(row.direct_provider),lastAttemptedAt:row.last_attempted_at||'',lastSuccessAt:row.last_success_at||'',lastError:row.last_error||''};}
+function opportunityDeadlineInfo(row){
+  if(!row.deadline||!validDate(row.deadline))return null;
+  const at=Date.parse(`${row.deadline}T${row.deadline_time||'23:59'}:00+02:00`),remaining=at-Date.now();return {at,days:Math.ceil(remaining/86400000)};
+}
+function refreshOpportunityStatuses(){
+  const now=sastParts(),today=`${now.year}-${now.month}-${now.day}`,minute=`${now.hour}:${now.minute}`;
+  db.prepare("UPDATE opportunities SET status='expired',updated_at=? WHERE status='published' AND deadline IS NOT NULL AND (deadline<? OR (deadline=? AND COALESCE(deadline_time,'23:59')<=?))").run(nowIso(),today,today,minute);
+}
+function opportunityReminderWindows(){const parsed=(process.env.PQ_OPPORTUNITY_REMINDER_DAYS||'7,30').split(',').map(Number).filter(n=>Number.isInteger(n)&&n>0&&n<=90);return [...new Set(parsed)].sort((a,b)=>a-b).slice(0,5);}
 function parseQuizQuestions(value){
   let questions;try{questions=typeof value==='string'?JSON.parse(value):value;}catch{return null;}
   if(!Array.isArray(questions)||questions.length<1||questions.length>30)return null;
@@ -647,8 +864,15 @@ async function handleApi(req,res,url) {
     return json(res,200,{updates:rows.map(noticeRecord)});
   }
   if(method==='GET'&&url.pathname==='/api/public/opportunities'){
-    const rows=db.prepare('SELECT * FROM opportunities ORDER BY category,title').all();
+    refreshOpportunityStatuses();
+    const rows=db.prepare("SELECT * FROM opportunities WHERE status='published' ORDER BY category,title").all().filter(row=>{const d=opportunityDeadlineInfo(row);return !d||d.at>=Date.now();});
     return json(res,200,{opportunities:rows.map(publicOpportunityRow)});
+  }
+  if(method==='GET'&&url.pathname==='/api/public/opportunities/closing-soon'){
+    refreshOpportunityStatuses();
+    const windows=opportunityReminderWindows(),max=windows.at(-1)||30;
+    const rows=db.prepare("SELECT * FROM opportunities WHERE status='published' AND deadline IS NOT NULL AND deadline<>'' ORDER BY deadline,deadline_time,title").all().map(row=>({row,deadlineInfo:opportunityDeadlineInfo(row)})).filter(x=>x.deadlineInfo&&x.deadlineInfo.at>=Date.now()&&x.deadlineInfo.days<=max).map(x=>({...publicOpportunityRow(x.row),daysRemaining:x.deadlineInfo.days,reminderWindow:windows.find(w=>x.deadlineInfo.days<=w)||max}));
+    return json(res,200,{opportunities:rows,reminderWindows:windows,timeZone:'Africa/Johannesburg'});
   }
   if(method==='POST'&&url.pathname==='/api/public/parent-feedback'){
     if(!rateLimitAnonymousFeedback())return fail(res,429,'feedback_rate_limited','The anonymous feedback form has reached its short-term submission limit. Please try again later.');
@@ -804,12 +1028,12 @@ async function handleApi(req,res,url) {
     recordEvent(admin.id,admin.id,'update_updated',{updateId:id});return json(res,200,{update:noticeRecord(db.prepare('SELECT id,title,body,grade,audience,status,is_sample,created_at,updated_at FROM notices WHERE id=?').get(id))});
   }
   if(method==='GET'&&url.pathname==='/api/admin/opportunities'){
-    const admin=requireAdmin(req,res);if(!admin)return;
-    return json(res,200,{opportunities:db.prepare('SELECT * FROM opportunities ORDER BY category,title').all().map(opportunityRecord)});
+    const admin=requireAdmin(req,res);if(!admin)return;refreshOpportunityStatuses();
+    return json(res,200,{opportunities:db.prepare("SELECT * FROM opportunities ORDER BY CASE status WHEN 'pending_review' THEN 0 WHEN 'draft' THEN 1 WHEN 'published' THEN 2 ELSE 3 END,deadline,title").all().map(opportunityRecord)});
   }
   if(method==='POST'&&url.pathname==='/api/admin/opportunities'){
     const admin=requireAdmin(req,res);if(!admin)return;const v=validateOpportunity(await readBody(req));if(v.error)return fail(res,400,'invalid_opportunity',v.error);const o=v.value,stamp=nowIso();
-    const result=db.prepare('INSERT INTO opportunities(category,title,provider,eligibility,opening_date,deadline,status,official_url,last_checked,description,is_sample,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)').run(o.category,o.title,o.provider,o.eligibility,o.openingDate,o.deadline,o.status,o.officialLink,o.lastChecked,o.description,o.isSample?1:0,stamp,stamp);
+    const result=db.prepare('INSERT INTO opportunities(category,title,provider,eligibility,opening_date,deadline,deadline_time,study_level,status,official_url,source_url,last_checked,discovered_at,description,is_sample,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)').run(o.category,o.title,o.provider,o.eligibility,o.openingDate,o.deadline,o.deadlineTime,o.studyLevel,o.status,o.officialLink,o.sourceLink,o.lastChecked,null,o.description,o.isSample?1:0,stamp,stamp);
     recordEvent(admin.id,admin.id,'opportunity_created',{opportunityId:Number(result.lastInsertRowid)});return json(res,201,{opportunity:opportunityRecord(db.prepare('SELECT * FROM opportunities WHERE id=?').get(Number(result.lastInsertRowid)))});
   }
   const adminOpportunityMatch=url.pathname.match(/^\/api\/admin\/opportunities\/(\d+)$/);
@@ -817,8 +1041,26 @@ async function handleApi(req,res,url) {
     const admin=requireAdmin(req,res);if(!admin)return;const id=Number(adminOpportunityMatch[1]),current=db.prepare('SELECT id FROM opportunities WHERE id=?').get(id);if(!current)return fail(res,404,'opportunity_not_found','Opportunity not found.');
     if(method==='DELETE'){db.prepare('DELETE FROM opportunities WHERE id=?').run(id);recordEvent(admin.id,admin.id,'opportunity_deleted',{opportunityId:id});return json(res,200,{deleted:true});}
     const v=validateOpportunity(await readBody(req));if(v.error)return fail(res,400,'invalid_opportunity',v.error);const o=v.value;
-    db.prepare('UPDATE opportunities SET category=?,title=?,provider=?,eligibility=?,opening_date=?,deadline=?,status=?,official_url=?,last_checked=?,description=?,is_sample=?,updated_at=? WHERE id=?').run(o.category,o.title,o.provider,o.eligibility,o.openingDate,o.deadline,o.status,o.officialLink,o.lastChecked,o.description,o.isSample?1:0,nowIso(),id);
+    db.prepare("UPDATE opportunities SET category=?,title=?,provider=?,eligibility=?,opening_date=?,deadline=?,deadline_time=?,study_level=?,status=?,official_url=?,source_url=?,last_checked=?,description=?,is_sample=?,review_reason=CASE WHEN ?='published' THEN '' ELSE review_reason END,updated_at=? WHERE id=?").run(o.category,o.title,o.provider,o.eligibility,o.openingDate,o.deadline,o.deadlineTime,o.studyLevel,o.status,o.officialLink,o.sourceLink,o.lastChecked,o.description,o.isSample?1:0,o.status,nowIso(),id);
     recordEvent(admin.id,admin.id,'opportunity_updated',{opportunityId:id});return json(res,200,{opportunity:opportunityRecord(db.prepare('SELECT * FROM opportunities WHERE id=?').get(id))});
+  }
+  if(method==='GET'&&url.pathname==='/api/admin/opportunity-sources'){
+    const admin=requireAdmin(req,res);if(!admin)return;const runs=db.prepare('SELECT * FROM opportunity_discovery_runs ORDER BY id DESC LIMIT 10').all();
+    return json(res,200,{sources:db.prepare('SELECT * FROM opportunity_sources ORDER BY id DESC').all().map(opportunitySourceRecord),runs,reminderWindows:opportunityReminderWindows()});
+  }
+  if(method==='POST'&&url.pathname==='/api/admin/opportunity-sources'){
+    const admin=requireAdmin(req,res);if(!admin)return;const v=validateOpportunitySource(await readBody(req));if(v.error)return fail(res,400,'invalid_opportunity_source',v.error);const s=v.value,stamp=nowIso();
+    try{const result=db.prepare('INSERT INTO opportunity_sources(name,provider,source_type,source_url,category,enabled,terms_confirmed,direct_provider,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)').run(s.name,s.provider,s.sourceType,s.sourceUrl,s.category,s.enabled?1:0,s.termsConfirmed?1:0,s.directProvider?1:0,stamp,stamp);recordEvent(admin.id,admin.id,'opportunity_source_created',{sourceId:Number(result.lastInsertRowid)});return json(res,201,{source:opportunitySourceRecord(db.prepare('SELECT * FROM opportunity_sources WHERE id=?').get(Number(result.lastInsertRowid)))});}catch(error){if(String(error.message).includes('UNIQUE'))return fail(res,409,'duplicate_opportunity_source','That feed/API URL is already configured.');throw error;}
+  }
+  const sourceMatch=url.pathname.match(/^\/api\/admin\/opportunity-sources\/(\d+)$/);
+  if(sourceMatch&&['PATCH','DELETE'].includes(method)){
+    const admin=requireAdmin(req,res);if(!admin)return;const id=Number(sourceMatch[1]),current=db.prepare('SELECT * FROM opportunity_sources WHERE id=?').get(id);if(!current)return fail(res,404,'opportunity_source_not_found','Opportunity source not found.');
+    if(method==='DELETE'){db.prepare('DELETE FROM opportunity_sources WHERE id=?').run(id);recordEvent(admin.id,admin.id,'opportunity_source_deleted',{sourceId:id});return json(res,200,{deleted:true});}
+    const v=validateOpportunitySource(await readBody(req));if(v.error)return fail(res,400,'invalid_opportunity_source',v.error);const s=v.value;
+    try{db.prepare('UPDATE opportunity_sources SET name=?,provider=?,source_type=?,source_url=?,category=?,enabled=?,terms_confirmed=?,direct_provider=?,updated_at=? WHERE id=?').run(s.name,s.provider,s.sourceType,s.sourceUrl,s.category,s.enabled?1:0,s.termsConfirmed?1:0,s.directProvider?1:0,nowIso(),id);recordEvent(admin.id,admin.id,'opportunity_source_updated',{sourceId:id});return json(res,200,{source:opportunitySourceRecord(db.prepare('SELECT * FROM opportunity_sources WHERE id=?').get(id))});}catch(error){if(String(error.message).includes('UNIQUE'))return fail(res,409,'duplicate_opportunity_source','That feed/API URL is already configured.');throw error;}
+  }
+  if(method==='POST'&&url.pathname==='/api/admin/opportunity-discovery/run'){
+    const admin=requireAdmin(req,res);if(!admin)return;const summary=await runOpportunityDiscovery('manual');recordEvent(admin.id,admin.id,'opportunity_discovery_run',summary);return json(res,200,summary);
   }
   if(method==='GET'&&url.pathname==='/api/admin/quizzes'){
     const admin=requireAdmin(req,res);if(!admin)return;
@@ -881,7 +1123,7 @@ async function handleApi(req,res,url) {
     const admin=requireAdmin(req,res);if(!admin)return;
     const pending=db.prepare("SELECT COUNT(*) AS n FROM users WHERE role='learner' AND status='pending'").get().n;
     const approved=db.prepare("SELECT COUNT(*) AS n FROM users WHERE role='learner' AND status='approved'").get().n;
-    const opportunitiesCount=db.prepare('SELECT COUNT(*) AS n FROM opportunities').get().n;
+    const opportunitiesCount=db.prepare("SELECT COUNT(*) AS n FROM opportunities WHERE status='published'").get().n;
     const content={
       resources:db.prepare('SELECT COUNT(*) AS n FROM resources').get().n,
       notices:db.prepare('SELECT COUNT(*) AS n FROM notices').get().n,
@@ -979,6 +1221,7 @@ async function createAdmin() {
 (async()=>{
   dummyHash=await hashPassword(crypto.randomBytes(32).toString('hex'));
   if(process.argv.includes('--create-admin')){await createAdmin();db.close();return;}
+  if(process.argv.includes('--discover-opportunities')){const summary=await runOpportunityDiscovery('scheduled-cli');process.stdout.write(`Opportunity discovery finished: ${summary.sourceCount} sources, ${summary.importedCount} imported, ${summary.errorCount} errors.\n`);db.close();return;}
   db.prepare('DELETE FROM sessions WHERE expires_at<=?').run(nowIso());
   const server=http.createServer(async(req,res)=>{
     setSecurityHeaders(res);
@@ -998,6 +1241,7 @@ async function createAdmin() {
     }
   });
   server.listen(PORT,HOST,()=>process.stdout.write(`PQ Tutor is available at http://${HOST}:${PORT}\nDatabase: ${DB_FILE}\n`));
+  if(process.env.PQ_OPPORTUNITY_SCHEDULER==='1'){const discoveryTimer=setInterval(runScheduledOpportunityDiscovery,60*1000);discoveryTimer.unref();}
   const cleanup=setInterval(()=>db.prepare('DELETE FROM sessions WHERE expires_at<=?').run(nowIso()),60*60*1000);cleanup.unref();
   for(const signal of ['SIGINT','SIGTERM'])process.on(signal,()=>{server.close(()=>{clearInterval(cleanup);db.close();process.exit(0);});});
 })().catch(error=>{console.error(error.message);process.exitCode=1;try{db.close();}catch{}});

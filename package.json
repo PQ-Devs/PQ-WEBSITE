@@ -9,6 +9,7 @@
   "scripts": {
     "start": "node server.js",
     "create-admin": "node server.js --create-admin",
+    "discover:opportunities": "node server.js --discover-opportunities",
     "start:configured": "node --env-file=.env server.js"
   }
 }

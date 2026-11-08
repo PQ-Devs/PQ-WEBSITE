@@ -5,3 +5,12 @@ data/
 .env
 .env.*
 !.env.example
+
+# Runtime secrets and local data
+*.log
+*.tmp
+*.temp
+*.bak
+*.swp
+/work/
+/temp/
