@@ -1,6 +1,6 @@
 'use strict';
 
-// PQ Tutor local application server. Node 24+ (uses the built-in node:sqlite module).
+// PQ Tutor local application server. SQLite is the default; PostgreSQL is opt-in.
 const http = require('node:http');
 const fs = require('node:fs');
 const path = require('node:path');
@@ -9,9 +9,12 @@ const dns = require('node:dns').promises;
 const { isIP } = require('node:net');
 const { promisify } = require('node:util');
 const { DatabaseSync } = require('node:sqlite');
+const { PostgresSyncDatabase } = require('./lib/postgres-sync-database');
 
 const scrypt = promisify(crypto.scrypt);
 const ROOT = __dirname;
+const DATABASE_DRIVER = String(process.env.PQ_DATABASE_DRIVER || 'sqlite').trim().toLowerCase();
+if (!['sqlite','postgres'].includes(DATABASE_DRIVER)) throw new Error('PQ_DATABASE_DRIVER must be sqlite or postgres.');
 const DB_FILE = path.resolve(process.env.PQ_DATABASE_PATH || path.join(ROOT, 'data', 'pq-tutor.sqlite'));
 const PORT = Number(process.env.PQ_PORT || process.env.PORT || 3000);
 const HOST = process.env.PQ_HOST || '127.0.0.1';
@@ -25,14 +28,14 @@ const RESET_PREVIEW_AVAILABLE = EMAIL_PROVIDER === 'preview' && process.env.NODE
 const RESEND_API_KEY = process.env.PQ_RESEND_API_KEY || '';
 const EMAIL_FROM = process.env.PQ_EMAIL_FROM || '';
 const UPLOAD_DIR = path.join(path.dirname(DB_FILE), 'uploads');
-const db = (() => {
+const db = DATABASE_DRIVER === 'sqlite' ? (() => {
   fs.mkdirSync(path.dirname(DB_FILE), { recursive: true });
   const connection = new DatabaseSync(DB_FILE);
   connection.exec('PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000;');
   return connection;
-})();
+})() : new PostgresSyncDatabase(process.env.DATABASE_URL);
 
-db.exec(`
+if (DATABASE_DRIVER === 'sqlite') db.exec(`
   CREATE TABLE IF NOT EXISTS users (
     id INTEGER PRIMARY KEY,
     display_name TEXT NOT NULL CHECK(length(display_name) BETWEEN 1 AND 80),
@@ -269,7 +272,7 @@ function migrateSchema() {
 
 const nowIso = () => new Date().toISOString();
 const todayIso = () => new Date().toISOString().slice(0, 10);
-migrateSchema();
+if (DATABASE_DRIVER === 'sqlite') migrateSchema();
 function seedSampleContent() {
   if(db.prepare('SELECT 1 FROM app_migrations WHERE version=2').get())return;
   const insertResource = db.prepare('INSERT INTO resources(title,subject,summary,grade,content,created_at,topic,kind,status,is_sample,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)');
@@ -322,7 +325,7 @@ function seedSampleContent() {
   }
   db.prepare('INSERT INTO app_migrations(version,applied_at) VALUES(2,?)').run(nowIso());
 }
-seedSampleContent();
+if (DATABASE_DRIVER === 'sqlite') seedSampleContent();
 function seedAssessmentContent(){
   if(db.prepare('SELECT 1 FROM app_migrations WHERE version=3').get())return;
   const stamp=nowIso(),releaseAt=new Date(Date.now()+24*60*60*1000).toISOString();
@@ -333,7 +336,17 @@ function seedAssessmentContent(){
   db.prepare("INSERT INTO online_quizzes(title,grade,subject,topic,duration_minutes,release_at,status,questions_json,is_sample,created_at,updated_at) VALUES('Example timed algebra check',10,'Mathematics','Linear equations',10,?,'published',?,1,?,?)").run(releaseAt,JSON.stringify(questions),stamp,stamp);
   db.prepare('INSERT INTO app_migrations(version,applied_at) VALUES(3,?)').run(stamp);
 }
-seedAssessmentContent();
+if (DATABASE_DRIVER === 'sqlite') seedAssessmentContent();
+
+if (DATABASE_DRIVER === 'postgres') {
+  const requiredTables=['users','sessions','password_reset_codes','resources','notices','schedules','quizzes','account_events','opportunities','opportunity_sources','opportunity_discovery_state','opportunity_discovery_runs','email_previews','app_migrations','online_quizzes','quiz_attempts','physical_marks','anonymous_feedback'];
+  try {
+    for (const table of requiredTables) db.prepare(`SELECT * FROM public."${table}" LIMIT 0`).all();
+  } catch {
+    db.close();
+    throw new Error('PostgreSQL is selected, but its prepared PQ Tutor schema is unavailable or incomplete. Apply the documented schema first; the website does not apply database migrations automatically.');
+  }
+}
 
 const dummySalt = crypto.randomBytes(16).toString('hex');
 let dummyHash = '';
@@ -508,6 +521,14 @@ function validateOpportunity(body){
   return {value:{category,title,provider,eligibility,openingDate:openingDate||null,deadline:deadline||null,deadlineTime:deadlineTime||null,studyLevel,status,officialLink,sourceLink:sourceLink||null,lastChecked,description,isSample}};
 }
 const OPPORTUNITY_CATEGORIES=['Bursary','University','College','Learnership','Apprenticeship','Internship','Certification'];
+const OFFICIAL_OPPORTUNITY_SOURCE_PACK=[
+  {name:'National Student Financial Aid Scheme (NSFAS)',provider:'NSFAS',sourceUrl:'https://nsfas.org.za/',category:'Bursary',enabled:false,termsConfirmed:false},
+  {name:'Funza Lushaka Bursary Programme',provider:'Department of Basic Education',sourceUrl:'https://www.funzalushaka.doe.gov.za/',category:'Bursary',enabled:true,termsConfirmed:true},
+  {name:'North West Provincial Government Bursary',provider:'North West Provincial Government',sourceUrl:'https://bursaries.nwpg.gov.za/',category:'Bursary',enabled:true,termsConfirmed:true},
+  {name:'Free State Health Bursary Portal',provider:'Free State Department of Health',sourceUrl:'https://fsh-careinfo.fshealth.gov.za/',category:'Bursary',enabled:true,termsConfirmed:true},
+  {name:'LH Marthinusen Careers',provider:'LH Marthinusen',sourceUrl:'https://www.lhm.co.za/',category:'Apprenticeship',enabled:true,termsConfirmed:true},
+  {name:'Standard Bank Learnerships',provider:'Standard Bank',sourceUrl:'https://careers.standardbank.com/',category:'Learnership',enabled:true,termsConfirmed:true}
+];
 function sastParts(date=new Date()){
   const parts=new Intl.DateTimeFormat('en-CA',{timeZone:'Africa/Johannesburg',year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',hourCycle:'h23'}).formatToParts(date);
   return Object.fromEntries(parts.filter(p=>p.type!=='literal').map(p=>[p.type,p.value]));
@@ -1110,6 +1131,14 @@ async function handleApi(req,res,url) {
     const admin=requireAdmin(req,res);if(!admin)return;const runs=db.prepare('SELECT * FROM opportunity_discovery_runs ORDER BY id DESC LIMIT 10').all();
     return json(res,200,{sources:db.prepare('SELECT * FROM opportunity_sources ORDER BY id DESC').all().map(opportunitySourceRecord),runs,reminderWindows:opportunityReminderWindows()});
   }
+  if(method==='POST'&&url.pathname==='/api/admin/opportunity-sources/add-official-pack'){
+    const admin=requireAdmin(req,res);if(!admin)return;const body=await readBody(req);if(body.confirmAutomatedAccess!==true)return fail(res,400,'source_terms_confirmation_required','Confirm you reviewed the listed source terms before adding the official source pack.');
+    const insert=db.prepare('INSERT OR IGNORE INTO opportunity_sources(name,provider,source_type,source_url,category,enabled,terms_confirmed,direct_provider,created_at,updated_at) VALUES(?,?,\'firecrawl\',?,?,?,?,1,?,?)');
+    let added=0,paused=0,existing=0;const stamp=nowIso();
+    for(const source of OFFICIAL_OPPORTUNITY_SOURCE_PACK){const result=insert.run(source.name,source.provider,source.sourceUrl,source.category,source.enabled?1:0,source.termsConfirmed?1:0,stamp,stamp);if(Number(result.changes)){added++;if(!source.enabled||!source.termsConfirmed)paused++;}else existing++;}
+    recordEvent(admin.id,admin.id,'official_opportunity_source_pack_added',{added,paused,alreadyConfigured:existing});
+    return json(res,200,{addedCount:added,pausedCount:paused,alreadyConfiguredCount:existing,sources:db.prepare('SELECT * FROM opportunity_sources WHERE source_type=\'firecrawl\' ORDER BY id DESC').all().map(opportunitySourceRecord)});
+  }
   if(method==='POST'&&url.pathname==='/api/admin/opportunity-sources'){
     const admin=requireAdmin(req,res);if(!admin)return;const v=validateOpportunitySource(await readBody(req));if(v.error)return fail(res,400,'invalid_opportunity_source',v.error);const s=v.value,stamp=nowIso();
     try{const result=db.prepare('INSERT INTO opportunity_sources(name,provider,source_type,source_url,category,enabled,terms_confirmed,direct_provider,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)').run(s.name,s.provider,s.sourceType,s.sourceUrl,s.category,s.enabled?1:0,s.termsConfirmed?1:0,s.directProvider?1:0,stamp,stamp);recordEvent(admin.id,admin.id,'opportunity_source_created',{sourceId:Number(result.lastInsertRowid)});return json(res,201,{source:opportunitySourceRecord(db.prepare('SELECT * FROM opportunity_sources WHERE id=?').get(Number(result.lastInsertRowid)))});}catch(error){if(String(error.message).includes('UNIQUE'))return fail(res,409,'duplicate_opportunity_source','That feed/API URL is already configured.');throw error;}
@@ -1302,7 +1331,7 @@ async function createAdmin() {
       return fail(res,500,'server_error','The request could not be completed.');
     }
   });
-  server.listen(PORT,HOST,()=>process.stdout.write(`PQ Tutor is available at http://${HOST}:${PORT}\nDatabase: ${DB_FILE}\n`));
+  server.listen(PORT,HOST,()=>process.stdout.write(`PQ Tutor is available at http://${HOST}:${PORT}\nDatabase: ${DATABASE_DRIVER==='sqlite'?`SQLite (${DB_FILE})`:'PostgreSQL (server-side; URL hidden)'}\n`));
   if(process.env.PQ_OPPORTUNITY_SCHEDULER==='1'){const discoveryTimer=setInterval(runScheduledOpportunityDiscovery,60*1000);discoveryTimer.unref();}
   const cleanup=setInterval(()=>db.prepare('DELETE FROM sessions WHERE expires_at<=?').run(nowIso()),60*60*1000);cleanup.unref();
   for(const signal of ['SIGINT','SIGTERM'])process.on(signal,()=>{server.close(()=>{clearInterval(cleanup);db.close();process.exit(0);});});

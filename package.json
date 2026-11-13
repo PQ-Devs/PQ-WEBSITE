@@ -10,6 +10,12 @@
     "start": "node server.js",
     "create-admin": "node server.js --create-admin",
     "discover:opportunities": "node server.js --discover-opportunities",
-    "start:configured": "node --env-file=.env server.js"
+    "start:configured": "node --env-file=.env server.js",
+    "db:postgres:schema": "node scripts/sqlite-to-postgres.js schema",
+    "db:postgres:import": "node scripts/sqlite-to-postgres.js import",
+    "db:postgres:compare": "node scripts/sqlite-to-postgres.js compare"
+  },
+  "dependencies": {
+    "pg": "^8.23.1"
   }
 }

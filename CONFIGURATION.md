@@ -27,7 +27,9 @@ Open `http://127.0.0.1:3000`. Register a test learner account in the browser. It
 | --- | --- | --- |
 | `PQ_HOST` | `127.0.0.1` | Interface the local server binds to. |
 | `PQ_PORT` / `PORT` | `3000` | HTTP port. `PQ_PORT` takes precedence; hosted services can use their standard `PORT` variable. |
-| `PQ_DATABASE_PATH` | `outputs/data/pq-tutor.sqlite` | SQLite database file. Keep this file private and out of source control. |
+| `PQ_DATABASE_PATH` | `data/pq-tutor.sqlite` | SQLite database file. Keep this file private and out of source control. |
+| `PQ_DATABASE_DRIVER` | `sqlite` | Select `sqlite` (default) or `postgres`. PostgreSQL also requires `DATABASE_URL` and a prepared/imported schema. |
+| `DATABASE_URL` | unset | PostgreSQL connection URL read only by the server process. Keep the real URL in a private environment setting; do not commit it or expose it to browser code. |
 | `PQ_COOKIE_SECURE` | unset | Set to `1` only when HTTPS is configured in front of the app, so session cookies require HTTPS. |
 | `PQ_EMAIL_PROVIDER` | `disabled` | Set to `preview` for local-only test codes, or `resend` to enable real code delivery. |
 | `PQ_RESEND_API_KEY` | unset | Resend API key; required only with `PQ_EMAIL_PROVIDER=resend`. Keep it in the server environment, never in browser code or source control. |
@@ -58,7 +60,8 @@ The free transactional plan currently includes 3,000 emails per month with a 100
 - Library entries are categorized by grade, subject, and topic. Grades 8–9 support Mathematics; Grades 10–12 support Mathematics and Physical Sciences. Learners only receive published entries for their assigned grade.
 - Public schedule entries, published updates, and published opportunity listings are loaded from SQLite. Opportunity records support bursary, university, college, learnership, apprenticeship, internship, and Grade 12 certification categories. Staff can create, edit, publish, archive (closed/expired), or delete listings. Draft, pending-review, closed, and expired listings stay out of the public API.
 - Opportunity fields include provider, summary, eligibility, grade/study level, application and source URLs, optional opening/closing dates, optional SAST closing time, last-checked date, status, and sample marker. Use HTTPS URLs and ISO `YYYY-MM-DD` dates. A missing closing date is stored as null and displayed as “Deadline not listed”; staff should verify it before publishing. The app never infers a deadline from a feed publication date.
-- Admins configure authorized RSS, Atom, public JSON feeds/API URLs, official webpages with JSON-LD, and Firecrawl domains from Admin → Opportunities. A Firecrawl source must be an official provider's HTTPS domain root and remain marked as a direct provider; these admin-managed source rows form the search allowlist. Firecrawl Search receives only the configured domain via `includeDomains`; the server rechecks each result hostname, resolves the public URL, checks its path against `robots.txt`, and only then asks Firecrawl to extract structured fields from that candidate page. Source pages outside the configured domain and application links outside all enabled, allowlisted official domains (including third-party listing sites) are rejected or omitted for review. Firecrawl listings are always created as `pending_review`; no Firecrawl result is published automatically. Missing fields stay blank and get an explicit review reason. Missing dates are never inferred and display as “Deadline not listed.” Staff must confirm terms and automated-access permission for every source. RSS/Atom/JSON/JSON-LD import behavior remains unchanged.
+- Admins configure authorized RSS, Atom, public JSON feeds/API URLs, official webpages with JSON-LD, and Firecrawl domains from Admin → Opportunities. A Firecrawl source must be an official provider's HTTPS domain root and remain marked as a direct provider; these admin-managed source rows form the search allowlist. Firecrawl Search receives only the configured domain via `includeDomains`; the server rechecks each result hostname, resolves the public URL, checks its path against `robots.txt`, and only then asks Firecrawl to extract structured fields from that candidate page. Source pages outside the configured domain and application links outside all enabled, allowlisted official domains (including third-party listing sites) are rejected or omitted for review. Firecrawl listings are always created as `pending_review`; no Firecrawl result is published automatically. Missing fields stay blank and get an explicit review reason. Missing dates are never inferred and display as “Deadline not listed.” Staff confirm access terms individually for manual sources or once for the enabled providers in the curated starter pack. RSS/Atom/JSON/JSON-LD import behavior remains unchanged.
+- Admins can use **Add official sources** to add the curated starter pack in one action: Funza Lushaka, North West Provincial Government, Free State Health, LH Marthinusen, and Standard Bank. An admin confirmation is required before those sources are enabled. NSFAS is included as a paused source only because its published website terms restrict copying or distributing site content; obtain permission or confirm applicable reuse rights before enabling it. The starter pack skips URLs already configured. At the time this pack was prepared, the enabled providers' relevant public pages were not disallowed by their robots rules; robots rules do not replace the admin's responsibility to review provider terms.
 - Firecrawl calls use the official `/v2/search` and `/v2/scrape` endpoints with server-side Bearer authentication. If `FIRECRAWL_API_KEY` is missing, invalid, rate-limited, or out of credits, the configured source records a safe error and other feeds continue. The key is never returned to the browser or written to logs. The current integration has not been verified against a live Firecrawl account until a valid key is configured and an admin runs **Check sources now**.
 - For local use, copy `.env.example` to `.env`, set `FIRECRAWL_API_KEY` privately, then start with `node --env-file=.env server.js` (or `npm run start:configured`). Add an official domain in Admin → Opportunities, choose **Firecrawl official-domain search**, select its default category, confirm the source's automated-access terms, and keep the direct-provider control checked. Use **Check sources now** to run it manually. `.env` is excluded by `.gitignore`; never paste the key into the admin form or commit it.
 - For deployment, set `FIRECRAWL_API_KEY` in the hosting provider's encrypted/private environment-variable settings for both the web process and whichever persistent scheduled process runs discovery. Do not include it in deployment source files or client build variables. The existing twice-weekly scheduler remains unchanged; each scheduled invocation uses the same key and SQLite database. Confirm the scheduler process has the variable before expecting Firecrawl checks to succeed.
@@ -87,3 +90,119 @@ The free transactional plan currently includes 3,000 emails per month with a 100
 - This is a local sample foundation. It does not implement email verification, password recovery delivery unless explicitly configured, production operations, or a claim of regulatory compliance. Configure and review production hosting, HTTPS, backups, account recovery, retention, and operational security before real learner use.
 
 All bundled schedules, resources, notices, and quizzes are examples. There are no seeded learner accounts or real learner marks.
+
+## SQLite to Supabase PostgreSQL migration preparation
+
+**SQLite remains the default and active database.** `PQ_DATABASE_DRIVER` defaults to `sqlite`, and `server.js` opens Node's built-in `node:sqlite` database at `data/pq-tutor.sqlite` (or `PQ_DATABASE_PATH` if explicitly set). Setting `PQ_DATABASE_DRIVER=postgres` selects the new server-only PostgreSQL adapter, which reads `DATABASE_URL`. The adapter refuses to create or migrate a PostgreSQL schema; the prepared schema and data must exist first. Do not set the driver to `postgres` until a separate staging check and cutover are approved.
+
+Start in SQLite mode (the normal current setup):
+
+```powershell
+$env:PQ_DATABASE_DRIVER = 'sqlite'
+node --env-file=.env .\server.js
+```
+
+Start in PostgreSQL mode only for a prepared staging database:
+
+```powershell
+# Set PQ_DATABASE_DRIVER=postgres and DATABASE_URL privately in the ignored .env
+# or the server's secret environment. Never put a connection URL in this command line.
+node --env-file=.env .\server.js
+```
+
+The app continues to use its custom `users` table, scrypt password hashes, hashed sessions, and server-side role checks. It does not use Supabase Auth or browser-side Supabase access. PostgreSQL IDs and `COUNT(*)` values are converted to JavaScript numbers; stored date/time fields remain ISO/date text as in SQLite; generated IDs use PostgreSQL `RETURNING`; unique/foreign-key/check errors are normalized for existing handlers. `BEGIN IMMEDIATE` is mapped to a transaction with a users-table write lock. The compatibility adapter runs SQL on a dedicated Node worker and preserves existing synchronous database call sites; queries are serialized and each synchronous database call blocks the web-server event loop while that query completes. Treat this as a staging/low-volume bridge and evaluate performance before production use.
+
+### What the current SQLite schema stores
+
+The schema includes users and scrypt password hashes; hashed session tokens and password-reset codes; resources, notices, schedules and legacy quizzes; account events; opportunities and their discovery sources/runs; online quizzes and attempts; teacher-only physical marks; anonymous feedback; email previews; and the app schema migration versions. Foreign-key relationships include sessions/reset codes to users, quiz attempts to quizzes and learners, marks to learners/staff, and audit rows to users. The migration copies all columns for these tables, including password hashes and the already-hashed session/reset values, but never prints row values. Current resource rows have no stored upload file references, and no upload directory was present during the backup audit.
+
+The current app hashes passwords with Node `scrypt` and stores only a password-hash string in `users.password_hash`. The future app adapter must continue using the same verification function and stored hash format. App sessions use opaque cookie tokens whose SHA-256 hashes are stored in `sessions`; password-reset codes are also stored as hashes. These values are migrated as database rows and never included in command output.
+
+### Backup and restore
+
+Use a new backup filename each time. The backup utility uses SQLite's online backup API, opens the source read-only, checks `integrity_check` and foreign keys, and prints a SHA-256 digest plus counts only. It refuses to overwrite an existing destination.
+
+```powershell
+node .\scripts\backup-sqlite.js .\data\pq-tutor.sqlite C:\path\outside\the\repo\pq-tutor-YYYYMMDD-HHMMSS.sqlite
+node .\scripts\sqlite-inventory.js C:\path\outside\the\repo\pq-tutor-YYYYMMDD-HHMMSS.sqlite
+```
+
+For a restore, stop the app first. Keep the current database and any `-wal`/`-shm` sidecars by renaming them to unused recovery filenames; never delete them. The PowerShell example below uses a timestamp and checks that it will not overwrite an existing recovery file. Then copy the verified backup into the now-unused database path and start the app, confirming the database path it prints.
+
+```powershell
+$stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
+$db = (Resolve-Path .\data).Path + '\pq-tutor.sqlite'
+$suffix = ".before-restore-$stamp"
+foreach ($file in @($db, "$db-wal", "$db-shm")) {
+  if (Test-Path -LiteralPath $file) {
+    $saved = "$file$suffix"
+    if (Test-Path -LiteralPath $saved) { throw "Recovery file already exists: $saved" }
+    Move-Item -LiteralPath $file -Destination $saved
+  }
+}
+$backup = 'C:\path\outside\the\repo\pq-tutor-YYYYMMDD-HHMMSS.sqlite'
+if (Test-Path -LiteralPath $db) { throw 'Database path is not empty; stop and inspect before restoring.' }
+Copy-Item -LiteralPath $backup -Destination $db
+```
+
+Do not run that restore procedure during migration preparation. The original database must remain available until a restored app is confirmed. Keep the preparation backup outside this repository and retain the path and SHA-256 printed by the backup command separately; never commit the backup or its local path.
+
+### Supabase connection and schema preparation
+
+`pg` is a server-side Node.js dependency used by migration scripts and by the selectable PostgreSQL adapter. The app adapter reads `DATABASE_URL` only from the process environment, enforces TLS with certificate validation, uses one dedicated connection, and never logs the URL. The public tables in the prepared schema have row-level security enabled with no browser-facing policies. The Node server connects privately and continues to enforce learner/admin authorization itself; do not put `DATABASE_URL` or a database password in browser code.
+
+Keep the real connection string in the ignored local `.env` file or a deployment secret manager. `.env.example` has only a blank `DATABASE_URL=` placeholder and defaults `PQ_DATABASE_DRIVER` to `sqlite`. Do not commit `.env`, paste the URL into chat, or put it in a command-line argument. In PowerShell, after setting the variable in the private local environment, the explicit migration commands are:
+
+```powershell
+node --env-file=.env .\scripts\sqlite-to-postgres.js schema
+node --env-file=.env .\scripts\sqlite-to-postgres.js import C:\path\outside\the\repo\pq-tutor-YYYYMMDD-HHMMSS.sqlite
+node --env-file=.env .\scripts\sqlite-to-postgres.js compare C:\path\outside\the\repo\pq-tutor-YYYYMMDD-HHMMSS.sqlite
+```
+
+For a safe, read-only staging connection check, run this PowerShell command from the project folder:
+
+```powershell
+node --env-file=.env .\scripts\postgres-preflight.js
+```
+
+Node loads `.env` into the server process without displaying its contents. The preflight uses the existing `pg` driver and the same TLS certificate validation as the app, with a bounded 10-second connection timeout and transaction-local statement timeout. It begins a read-only transaction, reads only the database name and public table names/count, and rolls back. It never prints the URL, password, raw connection error, or row data. It does not create or alter tables or import data. Do not share connection strings or passwords when reporting an error.
+
+The migration commands above are **not run as part of preparing this project**. The `schema` command creates the PostgreSQL tables; it is not automatically run by `npm start`. Use the connection method and URL copied from the Supabase dashboard. Supabase recommends a direct connection for long-running backends and migrations; use its session pooler where a direct IPv6 endpoint is unreachable from an IPv4-only network. The migration requires a PostgreSQL connection that supports transactions. Review [Supabase's connection guidance](https://supabase.com/docs/guides/database/connecting-to-postgres) before choosing a URL.
+
+### Repeatable import behavior
+
+1. Create a fresh, verified SQLite backup and keep it outside Git.
+2. Create/select an empty Supabase project or a clean schema. Do not target a database that contains unrelated app data.
+3. Run the `schema` command above and inspect the schema in Supabase.
+4. Run `import <backup.sqlite>`. It validates the SQLite schema, integrity, and foreign keys, then imports all 18 app tables in one PostgreSQL transaction while preserving primary keys. Unique conflicts or failed constraints roll back the whole import. Password hashes, session hashes, and reset-code hashes are copied without transformation.
+5. The first import refuses to proceed if any target app table already has rows. A successful import records only its source SHA-256 and table counts in `pq_sqlite_import_state`. Re-running uses upserts on each table's primary key, so it does not create duplicate primary-key rows. It does not delete PostgreSQL-only rows. If SQLite rows have been removed since a prior import, compare will show a count difference; resolve it deliberately rather than deleting automatically.
+6. Run `compare <backup.sqlite>`. Review per-table SQLite/PostgreSQL row counts and every listed foreign-key orphan count. Expected result before cutover: matching counts and zero orphans. Resolve any differences before proceeding.
+
+The importer never prints row contents, user names/emails, password hashes, session tokens, reset-code hashes, or the connection URL. It reports only the backup path/digest, counts, table names, and relationship totals. Do not share a connection error dump if it contains private host details.
+
+### Current Supabase staging status (2026-11-14)
+
+The prepared 19-table schema and a verified SQLite snapshot have been loaded into the dedicated `PQ Tutor Website` Supabase project. The snapshot SHA-256 and all 18 app-table counts match; the 12 checked foreign-key relationships have zero orphan rows. The imported data includes one approved admin and one approved learner. The app's PostgreSQL adapter has not yet completed a connection from the local Node environment, so sign-in/permission checks against PostgreSQL and app cutover remain outstanding. Keep `PQ_DATABASE_DRIVER=sqlite` until the Node preflight succeeds and the staging app journeys are verified. The verified SQLite backup remains outside this repository; never commit it.
+
+### Application verification before cutover
+
+The selectable PostgreSQL adapter is implemented, but the app has not connected to Supabase or been validated with imported app records. Before cutover, run it against a **staging copy** of the migrated database while production/local SQLite remains unchanged. Verify:
+
+- Sign in using the existing admin account and a test learner account; confirm the existing scrypt hashes authenticate without resetting passwords.
+- Admin-only learner approval, resource/schedule/update/opportunity management, quiz management, physical marks, and reports work only for admins.
+- Pending learners cannot access protected resources, quizzes, marks, reports, or another account; approved learners see only their own account/results and grade-appropriate content.
+- Public schedules/opportunities remain public; opportunity discovery/status expiry works; Firecrawl credentials remain server-only.
+- Learner quiz result release timing, physical-mark privacy, anonymous feedback behavior, and email preview/test mode remain unchanged.
+- Session expiry/logout and password reset still behave as expected. Decide whether to preserve current sessions from the snapshot or invalidate them at cutover; invalidating them requires learners/admins to sign in again but avoids keeping old sessions active longer than needed.
+
+Use test accounts and no real email sends during staging. Check that uploaded resource storage is migrated separately if any files exist by then; SQLite rows do not contain the file bytes.
+
+### Later cutover and rollback (not authorized or performed here)
+
+At a later, separately approved change: pause registrations, admin edits, scheduled discovery, and other database writes; create a final verified SQLite backup; import that final snapshot; compare counts/relationships; complete staging sign-in/permission checks; then deploy the reviewed PostgreSQL adapter and set `DATABASE_URL` only in the server's secret environment. Keep `PQ_DATABASE_PATH`/SQLite unchanged and the final SQLite backup preserved through the observation period. Monitor authentication and database errors before reopening writes.
+
+To roll back before PostgreSQL has accepted new writes, stop the app and set `PQ_DATABASE_DRIVER=sqlite` (or remove the variable), then start the SQLite-compatible version; it uses `data/pq-tutor.sqlite` or the configured `PQ_DATABASE_PATH`. If PostgreSQL has accepted new registrations, edits, quiz attempts, or other writes, switching straight back to the old SQLite file would lose those changes. Pause writes and export/reconcile the PostgreSQL-only changes back to SQLite (or obtain a specific data-loss decision) before rollback. Never delete either database during rollback.
+
+### Current database inventory
+
+Use `node scripts/sqlite-inventory.js <backup.sqlite>` to inspect table counts, column names, and foreign-key shape without printing any records. Inventory output reflects that backup snapshot only; take a fresh backup and compare fresh counts before any later import.
