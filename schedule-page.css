@@ -1,0 +1,83 @@
+/* Public Schedule page */
+#attendance-page{--schedule-navy:#12294A;--schedule-blue:#4C9CC8;--schedule-sky:#8FD0F0;--schedule-blue-d:#2F7BA8;--schedule-blue-aa:#2B7198;--schedule-tint:#EAF3F9;--schedule-bg:#F6F8FB;--schedule-mute:#5B6B7F;--schedule-line:#E0E7EF;--schedule-card:#FFFFFF;--schedule-hover:#F2F8FC;--schedule-track:#E7EEF4;padding:0 0 1px;background:var(--schedule-bg);color:var(--schedule-mute);font-family:"Plus Jakarta Sans",system-ui,sans-serif;font-style:normal;}
+#attendance-page *{box-sizing:border-box;font-family:"Plus Jakarta Sans",system-ui,sans-serif;font-style:normal;}
+#attendance-page .schedule-hero{padding:56px 56px 64px;background:radial-gradient(circle at 92% 0%,rgba(76,156,200,.4),transparent 55%),radial-gradient(circle at 0% 100%,rgba(143,208,240,.12),transparent 50%),var(--schedule-navy);color:#fff;}
+#attendance-page .schedule-hero-inner{width:100%;max-width:1320px;margin:0 auto;}
+#attendance-page .schedule-hero h1{margin:0 0 12px;color:#fff;font-size:52px;font-weight:800;line-height:1.08;letter-spacing:-.02em;}
+#attendance-page .schedule-hero h1 span{color:var(--schedule-sky);font-style:normal;}
+#attendance-page .schedule-hero p{max-width:500px;margin:0;color:#C5D3E4;font-size:16px;line-height:1.6;}
+#attendance-page .schedule-card-wrap{width:100%;max-width:1432px;margin:-28px auto 0;padding:0 56px;}
+#attendance-page .schedule-card{overflow:hidden;border:1px solid var(--schedule-line);border-radius:20px;background:#fff;background-image:none;box-shadow:0 12px 34px rgba(18,41,74,.1);}
+#attendance-page .schedule-card-top{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:16px;padding:22px 24px;}
+#attendance-page .schedule-card-title h2{margin:0;color:var(--schedule-navy);font-size:20px;font-weight:800;line-height:1.35;}
+#attendance-page .schedule-card-title p{margin:3px 0 0;color:var(--schedule-mute);font-size:12.5px;line-height:1.45;}
+#attendance-page .schedule-filter-tracks{display:flex;align-items:center;gap:12px;}
+#attendance-page .schedule-filter-track{display:inline-flex;align-items:center;gap:2px;padding:4px;border-radius:999px;background:var(--schedule-track);}
+#attendance-page .schedule-filter-button{min-width:38px;min-height:38px;display:inline-flex;align-items:center;justify-content:center;padding:8px 14px;border:0;border-radius:999px;background:transparent;color:var(--schedule-mute);font-size:13px;font-weight:600;line-height:1.2;white-space:nowrap;cursor:pointer;transition:background-color .15s ease,color .15s ease;}
+#attendance-page .schedule-filter-button[aria-pressed="true"]{background:var(--schedule-navy);color:#fff;}
+#attendance-page .schedule-filter-button:focus-visible,#attendance-page .schedule-interest-button:focus-visible{outline:2px solid var(--schedule-blue);outline-offset:2px;}
+#attendance-page .schedule-results{border-top:1px solid var(--schedule-line);}
+#attendance-page .schedule-table{width:100%;min-width:0;display:block;border:0;border-collapse:collapse;border-spacing:0;color:var(--schedule-navy);}
+#attendance-page .schedule-table thead,#attendance-page .schedule-table tbody{display:block;width:100%;}
+#attendance-page .schedule-table tr{display:grid;grid-template-columns:1.1fr 1.1fr .8fr 1.7fr 1fr;align-items:center;gap:12px;}
+#attendance-page .schedule-table thead tr{padding:13px 24px;border-top:0;background:var(--schedule-tint);}
+#attendance-page .schedule-table th{min-width:0;padding:0;border:0;color:var(--schedule-blue-aa);font-size:11px;font-weight:800;line-height:1.4;letter-spacing:.12em;text-align:left;text-transform:uppercase;}
+#attendance-page .schedule-table tbody tr{min-height:62px;padding:17px 24px;border-top:1px solid var(--schedule-line);transition:background-color .15s ease;}
+#attendance-page .schedule-table tbody tr:hover{background:var(--schedule-hover);}
+#attendance-page .schedule-table td{min-width:0;padding:0;border:0;color:var(--schedule-mute);font-size:14.5px;font-weight:600;line-height:1.4;}
+#attendance-page .schedule-cell-day{color:var(--schedule-navy)!important;font-weight:800!important;}
+#attendance-page .schedule-cell-time{font-variant-numeric:tabular-nums;color:var(--schedule-navy)!important;font-weight:600!important;white-space:nowrap;}
+#attendance-page .schedule-cell-grade{white-space:nowrap;}
+#attendance-page .schedule-cell-focus{display:flex;align-items:center;gap:9px;color:var(--schedule-navy)!important;}
+#attendance-page .schedule-cell-focus>span{width:9px;height:9px;flex:none;border-radius:3px;background:var(--schedule-blue);}
+#attendance-page .schedule-cell-focus.is-physical>span{background:var(--schedule-navy);}
+#attendance-page .schedule-format-pill{width:max-content;max-width:100%;display:inline-flex;align-items:center;gap:7px;padding:6px 12px;border-radius:999px;font-size:12.5px;font-weight:700;line-height:1.35;white-space:nowrap;}
+#attendance-page .schedule-format-pill>span{width:7px;height:7px;flex:none;border-radius:50%;background:var(--schedule-blue);}
+#attendance-page .schedule-format-pill.is-online{background:var(--schedule-tint);color:var(--schedule-blue-aa);}
+#attendance-page .schedule-format-pill.is-in-person{background:var(--schedule-navy);color:#fff;}
+#attendance-page .schedule-format-pill.is-in-person>span{background:var(--schedule-sky);}
+#attendance-page .schedule-loading{grid-column:1/-1!important;padding:28px 24px!important;color:var(--schedule-mute)!important;text-align:center;}
+#attendance-page .schedule-empty-state{min-height:176px;display:grid;align-content:center;justify-items:center;gap:5px;padding:44px 16px;border-top:1px solid var(--schedule-line);text-align:center;}
+#attendance-page .schedule-empty-state[hidden]{display:none!important;}
+#attendance-page .schedule-empty-state strong{color:var(--schedule-navy);font-size:19px;font-weight:800;line-height:1.35;}
+#attendance-page .schedule-empty-state p{margin:0;color:var(--schedule-mute);font-size:14px;line-height:1.55;}
+#attendance-page .schedule-interest{max-width:1432px;display:flex;align-items:center;justify-content:space-between;gap:24px;margin:32px auto 48px;padding:24px 56px 0;border-top:1px solid var(--schedule-line);}
+#attendance-page .schedule-interest h3{margin:0;color:var(--schedule-navy);font-size:18px;font-weight:800;line-height:1.4;}
+#attendance-page .schedule-interest p{margin:4px 0 0;color:var(--schedule-mute);font-size:14px;line-height:1.55;}
+#attendance-page .schedule-interest-button{min-height:46px;display:inline-flex;align-items:center;justify-content:center;gap:10px;padding:14px 24px;border:0;border-radius:12px;background:var(--schedule-navy);color:#fff;font-size:14px;font-weight:700;line-height:1.3;text-decoration:none;transition:background-color .15s ease;}
+#attendance-page .schedule-interest-button:hover{background:var(--schedule-blue-d);}
+@media(max-width:760px){
+  #attendance-page .schedule-hero{padding:30px 20px 52px;}
+  #attendance-page .schedule-hero h1{font-size:32.29px;line-height:1.08;}
+  #attendance-page .schedule-hero p{font-size:13.77px;}
+  #attendance-page .schedule-card-wrap{margin-top:-24px;padding:0 16px;}
+  #attendance-page .schedule-card{border-radius:18px;}
+  #attendance-page .schedule-card-top{align-items:stretch;flex-direction:column;padding:18px 16px;}
+  #attendance-page .schedule-filter-tracks{align-items:stretch;flex-direction:column;gap:10px;}
+  #attendance-page .schedule-filter-track{width:100%;min-width:0;overflow-x:auto;scrollbar-width:none;}
+  #attendance-page .schedule-filter-track::-webkit-scrollbar{display:none;}
+  #attendance-page .schedule-filter-button{min-width:0;min-height:38px;flex:1 0 auto;padding:8px 6px;font-size:12px;}
+  #attendance-page .schedule-filter-track:first-child .schedule-filter-button{flex:1 0 0;font-size:11px;}
+  #attendance-page .schedule-filter-track:first-child .schedule-filter-button:first-child{font-size:10px;letter-spacing:-.025em;}
+  #attendance-page .schedule-table thead{display:none;}
+  #attendance-page .schedule-table tbody tr{grid-template-columns:minmax(0,1fr) auto;grid-template-areas:"day time" "focus focus" "grade format";gap:8px 12px;padding:16px;}
+  #attendance-page .schedule-table td{font-size:13.31px;}
+  #attendance-page .schedule-cell-day{grid-area:day;}
+  #attendance-page .schedule-cell-time{grid-area:time;color:var(--schedule-mute)!important;font-weight:600!important;}
+  #attendance-page .schedule-cell-grade{grid-area:grade;}
+  #attendance-page .schedule-cell-focus{grid-area:focus;}
+  #attendance-page .schedule-cell-format{grid-area:format;text-align:right;}
+  #attendance-page .schedule-format-pill{font-size:12px;}
+  #attendance-page .schedule-interest{align-items:stretch;flex-direction:column;gap:18px;margin:24px 20px 32px;padding:24px 0 0;}
+  #attendance-page .schedule-interest-button{width:100%;}
+  body:has(#attendance-page.active) .site-footer nav{flex-wrap:wrap;justify-content:center;}
+  body:has(#attendance-page.active) .site-footer nav a{min-height:44px;display:inline-flex;align-items:center;}
+}
+@media(prefers-reduced-motion:reduce){#attendance-page *,#attendance-page *::before,#attendance-page *::after{scroll-behavior:auto!important;animation-duration:.01ms!important;animation-iteration-count:1!important;transition-duration:.01ms!important;}}
+
+/* Keep the schedule hero, table and footer aligned to the shared app gutter. */
+#attendance-page .schedule-hero { padding-left: var(--app-page-gutter, 56px); padding-right: var(--app-page-gutter, 56px); }
+#attendance-page .schedule-hero-inner { max-width: 1200px; }
+#attendance-page .schedule-card-wrap { width: calc(100% - var(--app-page-gutter, 56px) - var(--app-page-gutter, 56px)); max-width: 1200px; padding-left: 0; padding-right: 0; }
+#attendance-page .schedule-interest { width: calc(100% - var(--app-page-gutter, 56px) - var(--app-page-gutter, 56px)); max-width: 1200px; padding-left: 0; padding-right: 0; }
+@media(max-width:760px){#attendance-page .schedule-hero{padding-left:20px;padding-right:20px}#attendance-page .schedule-card-wrap{width:calc(100% - 40px);padding:0}#attendance-page .schedule-interest{width:calc(100% - 40px);margin-left:auto;margin-right:auto}}

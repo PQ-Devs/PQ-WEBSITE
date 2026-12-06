@@ -10,12 +10,28 @@
     "start": "node server.js",
     "create-admin": "node server.js --create-admin",
     "discover:opportunities": "node server.js --discover-opportunities",
+    "calendar:reminders": "node --env-file=.env server.js --calendar-reminders",
+    "calendar:reminders:preview": "node --env-file=.env server.js --calendar-reminders-dry-run",
     "start:configured": "node --env-file=.env server.js",
+    "preflight:turso": "node --env-file=.env scripts/turso-preflight.js",
+    "migrate:turso:learner-registration": "node --env-file=.env scripts/turso-migrate-registration.js",
+    "migrate:turso:updates": "node --env-file=.env scripts/turso-migrate-updates.js",
+    "migrate:turso:calendar": "node --env-file=.env scripts/turso-migrate-calendar.js",
+    "migrate:turso:opportunity-directory": "node --env-file=.env scripts/turso-migrate-opportunity-directory.js",
+    "migrate:turso:opportunity-review": "node --env-file=.env scripts/turso-migrate-opportunity-review.js",
+    "schema:turso:preview": "node --env-file=.env scripts/turso-schema.js",
+    "schema:turso:apply": "node --env-file=.env scripts/turso-schema.js --apply",
+    "db:turso:import": "node --env-file=.env scripts/sqlite-to-turso.js",
     "db:postgres:schema": "node scripts/sqlite-to-postgres.js schema",
     "db:postgres:import": "node scripts/sqlite-to-postgres.js import",
-    "db:postgres:compare": "node scripts/sqlite-to-postgres.js compare"
+    "db:postgres:compare": "node scripts/sqlite-to-postgres.js compare",
+    "migrate:turso:learner-profile": "node --env-file=.env scripts/turso-migrate-learner-profile.js",
+    "migrate:turso:learner-account": "node --env-file=.env scripts/turso-migrate-learner-account-details.js",
+    "migrate:turso:tutor-accounts": "node --env-file=.env scripts/turso-migrate-tutor-accounts.js",
+    "migrate:turso:resource-folders": "node --env-file=.env scripts/turso-migrate-resource-folders.js"
   },
   "dependencies": {
+    "@tursodatabase/serverless": "^1.4.1",
     "pg": "^8.23.1"
   }
 }

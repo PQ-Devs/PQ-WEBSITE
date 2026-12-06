@@ -3,6 +3,8 @@
 // Migration-only PostgreSQL connection. The website server does not import this
 // module, so SQLite remains the active application database.
 const { Pool } = require('pg');
+const fs = require('node:fs');
+const path = require('node:path');
 
 function createPostgresPool(applicationName = 'pq-tutor-migration') {
   const configuredUrl = process.env.DATABASE_URL;
@@ -24,9 +26,22 @@ function createPostgresPool(applicationName = 'pq-tutor-migration') {
     url.searchParams.delete(name);
   }
 
+  // Supabase's downloaded root CA can be supplied explicitly when the local
+  // Node trust store does not recognize the pooler's certificate chain.
+  // Verification stays enabled; never fall back to rejectUnauthorized:false.
+  let ca;
+  const caFile = process.env.DATABASE_SSL_CA_FILE;
+  if (caFile) {
+    try {
+      ca = fs.readFileSync(path.resolve(caFile), 'utf8');
+    } catch {
+      throw new Error('DATABASE_SSL_CA_FILE could not be read. Check the local certificate file path.');
+    }
+  }
+
   return new Pool({
     connectionString: url.toString(),
-    ssl: { rejectUnauthorized: true },
+    ssl: { rejectUnauthorized: true, ...(ca ? { ca } : {}) },
     max: 1,
     connectionTimeoutMillis: 10000,
     application_name: applicationName
